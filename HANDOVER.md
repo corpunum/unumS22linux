@@ -194,3 +194,7 @@ once and batch deploys (its backoff doubles); never put a service's process name
 - Wi-Fi probe rounds for s-household closed: round 3 (11-26) OufGeorge floor 2 joined, Elena (floor 3) not visible, skipped; Fri 11-27 07:28 leg joined OufGeorge (30 min revert), benchmark done, reverted to home. Phone on home AP, nothing joined.
 - revert.sh on the phone now takes an optional timeout arg: `sh revert.sh <net_id> [seconds]` (default 3600). Join procedure: wifi.md in the 11-26 handoff (arm revert first, psk piped over ssh stdin, relese.sh after join; if the home lease is empty after a revert, rerun relese.sh).
 - Open: signal logging + /proc/PID/stat at 1 Hz in watchdog.sh before any long S22 job (SIGSTOP root cause); device update design is s-openunum's backlog. Luna boost noted: no mechanical S22 work queued; owner-data/key work stays with Claude.
+
+## 2026-12-02 update (s-s22linux resume, U-2654d12c)
+- watchdog.sh now in repo (tools/hardware/rust-trial/watchdog.sh, d335cd16, not yet pushed): logs every signal it sends plus /proc/PID/stat of the job at 1 Hz to /srv/s22/state/watchdog-signals.log (rotates at 2 MiB). Deployed on the phone, old script kept as watchdog.sh.bak-20261202. The watchdog has no boot launcher, so it dies on reboot. Only the job's own PID is sampled, not children. Subagent output, not re-verified by me beyond the commit.
+- Next: run a long S22 job under it and read the log for the SIGSTOP; ship the commit via unumship request (gitleaks first).
