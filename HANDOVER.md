@@ -203,3 +203,9 @@ once and batch deploys (its backoff doubles); never put a service's process name
 - The 3 watchdog/HANDOVER commits shipped (unumship last ship 07:27Z, ci green).
 - First run under the new signal log: 2x `yes` (burntest, runjob.sh) from idle (BIG 25 C). BIG went 25 -> 47 -> 63 C in 2 s (BIG-core sensor, ~19 C/s), the watchdog aborted at 63 C (CONT, TERM, KILL logged; group already gone). No SIGSTOP seen: the abort path sends CONT first. Finding: 2 busy threads ramp BIG past the abort limit in about 2 s, faster than a 1 Hz sampler can pause. Any real job needs a CPU cap (cpulimit, taskset to LITTLE, or nice/cgroup quota) or a short duty cycle, not just the watchdog. Log: /srv/s22/rust-trial/logs/burntest.log, watchdog.log, /srv/s22/state/watchdog-signals.log.
 - Next: find the SIGSTOP source by running a capped job (1 thread on LITTLE) for 10+ min; no owner step needed.
+
+## 2026-12-03 EET: capped watchdog run clean (U-2654d12c)
+- 1-thread python busy loop, affinity cores 0-3 (LITTLE, cpu_capacity 355; phone has no taskset, used os.sched_setaffinity), nice 19, ~630 s, rc=0.
+- Peak 36.0 C any zone (limits 40 pause / 42 abort); 0 WARN/PAUSE/ABORT; 0 SIG lines in watchdog-signals.log; 602 STAT samples all R, 0 T.
+- So no SIGSTOP source reproduced when thermals stay low; earlier SIGSTOP likely tied to the thermal ramp path. Still open: SIGSTOP source under heat, no boot launcher for watchdog, samples only the job PID not children.
+- Watchdog left running on the phone (pid file in /srv/s22/rust-trial/). Next: capped run at higher duty (e.g. 2 LITTLE threads) or add child-PID sampling.
