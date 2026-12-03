@@ -198,3 +198,8 @@ once and batch deploys (its backoff doubles); never put a service's process name
 ## 2026-12-02 update (s-s22linux resume, U-2654d12c)
 - watchdog.sh now in repo (tools/hardware/rust-trial/watchdog.sh, d335cd16, not yet pushed): logs every signal it sends plus /proc/PID/stat of the job at 1 Hz to /srv/s22/state/watchdog-signals.log (rotates at 2 MiB). Deployed on the phone, old script kept as watchdog.sh.bak-20261202. The watchdog has no boot launcher, so it dies on reboot. Only the job's own PID is sampled, not children. Subagent output, not re-verified by me beyond the commit.
 - Next: run a long S22 job under it and read the log for the SIGSTOP; ship the commit via unumship request (gitleaks first).
+
+## 2026-12-03 update (s-s22linux resume, U-2654d12c)
+- The 3 watchdog/HANDOVER commits shipped (unumship last ship 07:27Z, ci green).
+- First run under the new signal log: 2x `yes` (burntest, runjob.sh) from idle (BIG 25 C). BIG went 25 -> 47 -> 63 C in 2 s (BIG-core sensor, ~19 C/s), the watchdog aborted at 63 C (CONT, TERM, KILL logged; group already gone). No SIGSTOP seen: the abort path sends CONT first. Finding: 2 busy threads ramp BIG past the abort limit in about 2 s, faster than a 1 Hz sampler can pause. Any real job needs a CPU cap (cpulimit, taskset to LITTLE, or nice/cgroup quota) or a short duty cycle, not just the watchdog. Log: /srv/s22/rust-trial/logs/burntest.log, watchdog.log, /srv/s22/state/watchdog-signals.log.
+- Next: find the SIGSTOP source by running a capped job (1 thread on LITTLE) for 10+ min; no owner step needed.
