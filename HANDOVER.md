@@ -217,3 +217,10 @@ once and batch deploys (its backoff doubles); never put a service's process name
 - Conclusion: LITTLE-only load, 1 or 2 threads, stays cool and never triggers SIGSTOP. SIGSTOP under heat is still unreproduced; it needs BIG-core load, which ramps 25->63 C in ~2 s.
 - Still open: SIGSTOP source under heat; no boot launcher for watchdog; samples job PID only, not children. SIM data renewal due 12-08 (U-ea52645f, owner item).
 - Next (no owner step): add child-PID sampling to watchdog.sh, then a BIG-core run capped by cpulimit/duty cycle (e.g. 25%) starting at idle, to see whether the watchdog's PAUSE (SIGSTOP) fires and is logged. Consider a boot launcher via the keepalive mechanism (restart once only).
+
+## 2026-12-08 EET: child-PID sampling deployed, BIG-core duty run (U-2654d12c)
+- watchdog.sh af1cb99b (CHILD lines `<epoch> CHILD pid= st= comm=` in watchdog-signals.log) deployed to /srv/s22/rust-trial/watchdog.sh; old copy watchdog.sh.bak-20261208 (timestamp is Dec 2, may not be the pre-change script). Restarted once: `cd /srv/s22/rust-trial && setsid nohup sh watchdog.sh >/dev/null 2>&1 </dev/null &`, it writes its own watchdog.pid (30453). Verified with a 2-sleep job: 66 CHILD lines, rc 0.
+- Core map: cpu0-3 LITTLE (cap 355), cpu4-6 MID (715), cpu7 BIG (1024).
+- BIG run: 1 python thread pinned to cpu7, nice 19, 0.1 s busy / 0.9 s sleep (10% duty), 90 s from 25 C: BIG sensor peaked 41 C (4 WARN lines at 40-41, abort limit 42), no PAUSE, no ABORT, 0 SIG lines, job states only R/S (never T). So even 10% duty on the BIG core nearly reaches the abort limit within ~50 s; the sensor is very fast. Still no SIGSTOP source found; the PAUSE path has not fired.
+- Open: boot launcher for the watchdog; SIGSTOP under heat unreproduced (to force PAUSE, lower the pause limit temporarily or run 20% duty with abort limit untouched); local commits not pushed yet (needs gitleaks + unumship request).
+- Skill to write: s22-capped-job runbook (inhibit file, check watchdog pid alive, runjob.sh, core pinning, read peak/WARN/SIG counts).
