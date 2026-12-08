@@ -209,3 +209,11 @@ once and batch deploys (its backoff doubles); never put a service's process name
 - Peak 36.0 C any zone (limits 40 pause / 42 abort); 0 WARN/PAUSE/ABORT; 0 SIG lines in watchdog-signals.log; 602 STAT samples all R, 0 T.
 - So no SIGSTOP source reproduced when thermals stay low; earlier SIGSTOP likely tied to the thermal ramp path. Still open: SIGSTOP source under heat, no boot launcher for watchdog, samples only the job PID not children.
 - Watchdog left running on the phone (pid file in /srv/s22/rust-trial/). Next: capped run at higher duty (e.g. 2 LITTLE threads) or add child-PID sampling.
+
+## 2026-12-08 EET: capped 2-thread LITTLE run clean (U-2654d12c)
+- Session restarted by session-spawn; corpunum-138 told (queued, was offline). Orchestrator is corpunum-138 now.
+- Run: 2 python busy loops, affinity cores 0 and 1 (LITTLE), nice 19, 630 s via runjob.sh littleburn2, rc=0, autosleep inhibit file set then removed.
+- Peak 37 C any zone (limits 40 pause / 42 abort); 602 run samples; 0 WARN/PAUSE/ABORT; 0 SIG lines in watchdog-signals.log. (The 63 C ABORT lines in watchdog.log are from the 12-03 BIG burst.)
+- Conclusion: LITTLE-only load, 1 or 2 threads, stays cool and never triggers SIGSTOP. SIGSTOP under heat is still unreproduced; it needs BIG-core load, which ramps 25->63 C in ~2 s.
+- Still open: SIGSTOP source under heat; no boot launcher for watchdog; samples job PID only, not children. SIM data renewal due 12-08 (U-ea52645f, owner item).
+- Next (no owner step): add child-PID sampling to watchdog.sh, then a BIG-core run capped by cpulimit/duty cycle (e.g. 25%) starting at idle, to see whether the watchdog's PAUSE (SIGSTOP) fires and is logged. Consider a boot launcher via the keepalive mechanism (restart once only).
