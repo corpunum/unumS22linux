@@ -8,6 +8,13 @@ PIDF=$D/job.pid
 CURF=$D/current.log
 SIGLOG=/srv/s22/state/watchdog-signals.log   # every signal sent + 1 Hz /proc/PID/stat of the job
 SIGMAX=2097152; tick=0
+# kids PID: log state letter + comm of every other process whose pgrp or session is PID (setsid job)
+kids() { for _f in /proc/[0-9]*/stat; do
+    read -r _l < $_f 2>/dev/null || continue
+    _c=${_l#*\(}; _c=${_c%\)*}; set -- $1 ${_l##*\) }   # $1=PID $2=state $3=ppid $4=pgrp $5=sess
+    _p=${_f#/proc/}; _p=${_p%/stat}
+    [ "$_p" != "$1" ] && { [ "$4" = "$1" ] || [ "$5" = "$1" ]; } && echo "$now CHILD pid=$_p st=$2 comm=$_c" >> $SIGLOG
+  done; }
 echo $$ > $D/watchdog.pid
 # sig NAME TARGET WHY: send a signal and log it (time, signal, target, rc, why)
 sig() { kill -$1 -- $2 2>/dev/null; _rc=$?; echo "$(date +%s) SIG $1 target=$2 rc=$_rc why=$3" >> $SIGLOG; return $_rc; }
@@ -38,6 +45,7 @@ while :; do
   if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
     state=run
     read -r st < /proc/$pid/stat 2>/dev/null && echo "$now STAT $st" >> $SIGLOG
+    kids $pid
     if [ "$max" -ge 42000 ]; then abort_n=$((abort_n+1)); else abort_n=0; fi
     if [ "$max" -ge 40000 ]; then hot_n=$((hot_n+1)); else hot_n=0; fi
     if [ "$max" -lt 38000 ]; then cool_n=$((cool_n+1)); else cool_n=0; fi
