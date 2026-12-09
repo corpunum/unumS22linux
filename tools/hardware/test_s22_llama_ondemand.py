@@ -6,6 +6,7 @@ import importlib.util
 import http.client
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from unittest import mock
 import urllib.request
 from pathlib import Path
 
+os.environ['S22_LLAMA_GUARD'] = '0'     # the real thermal zones must not pace the other tests; ThermalGuardTest builds its own
 HERE = Path(__file__).resolve().parent
 loader = importlib.machinery.SourceFileLoader('s22_llama_ondemand', str(HERE / 's22-llama-ondemand.py'))
 spec = importlib.util.spec_from_loader('s22_llama_ondemand', loader)
@@ -750,6 +752,186 @@ class LimitsTest(unittest.TestCase):
         th.join(10)
         self.assertIn(b'external', out['r'][0])
         od.unload('test')
+
+
+class FakeProc:
+    def __init__(self, pid=4242):
+        self.pid, self.rc = pid, None
+
+    def poll(self):
+        return self.rc
+
+    def wait(self, timeout=None):
+        self.rc = 0
+        return 0
+
+
+class ThermalGuardTest(unittest.TestCase):
+    """The guard with a fake temp reader, clock, sleep and signal function: no real signals, no threads, no sleeps."""
+
+    def make(self, env=None, temps=None):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.now = [0.0]
+        self.temp = [50.0]
+        self.sigs = []
+
+        def sleep(s):
+            self.now[0] += s
+            if temps:
+                self.temp[0] = temps.pop(0) if temps else self.temp[0]
+        self.od = mod.OnDemand(idle_s=600, argv=['x'], backend_port=1, hold=Path(self.tmp.name) / 'hold',
+                               state=Path(self.tmp.name) / 'state', mid_cap=None, preexec=None,
+                               clock=lambda: self.now[0], guard_env=env or {},
+                               temp_fn=lambda: self.temp[0], guard_sleep=sleep,
+                               sig_fn=lambda pg, sig: self.sigs.append((pg, int(sig))))
+        self.od.proc = FakeProc()
+        self.g = self.od.guard
+        return self.g
+
+    def events(self):
+        p = Path(self.tmp.name) / 'state' / 'ondemand.jsonl'
+        return [json.loads(ln) for ln in p.read_text().splitlines()] if p.exists() else []
+
+    def names(self):
+        return [e['event'] for e in self.events() if e['event'].isupper() or '-' in e['event']]
+
+    def test_pace_waits_until_cool_then_forwards(self):
+        g = self.make(temps=[63, 62.5, 61])
+        self.temp[0] = 64
+        waited = g.pace_wait()
+        self.assertEqual(waited, 3.0)
+        ev = [e for e in self.events() if e['event'] == 'PACE'][0]
+        self.assertEqual((ev['temp'], ev['temp_end']), (64, 61))
+
+    def test_pace_gives_up_after_max_and_below_limit_does_not_wait(self):
+        g = self.make(env={'S22_LLAMA_PACE_MAX_S': '5'})
+        self.temp[0] = 66
+        self.assertEqual(g.pace_wait(), 5.0)
+        self.temp[0] = 40
+        self.assertEqual(g.pace_wait(), 0.0)
+        self.assertEqual(self.names(), ['PACE'])
+
+    def test_pause_then_resume_when_cooled(self):
+        g = self.make()
+        self.temp[0] = 69.5
+        g.tick()
+        self.assertEqual(self.sigs, [(4242, signal.SIGSTOP)])
+        self.now[0] += 10
+        self.temp[0] = 64                    # not below RESUME_C (63) yet: stays stopped
+        g.tick()
+        self.assertEqual(len(self.sigs), 1)
+        self.now[0] += 5
+        self.temp[0] = 62
+        g.tick()
+        self.assertEqual(self.sigs[-1], (4242, signal.SIGCONT))
+        self.assertEqual(self.names(), ['PAUSE', 'RESUME'])
+        self.assertEqual(self.events()[-1]['paused_s'], 15.0)
+        self.assertFalse(g.paused)
+
+    def test_pause_timeout_resumes_even_if_hot_once(self):
+        g = self.make()
+        self.temp[0] = 70
+        g.tick()
+        self.now[0] += 45
+        self.temp[0] = 66                    # timeout, but below the pause limit: resumes, no strike
+        g.tick()
+        self.assertEqual([s for _, s in self.sigs], [signal.SIGSTOP, signal.SIGCONT])
+        self.assertEqual(g.strikes, 0)
+
+    def test_double_trip_stops_backend_and_answers_503_thermal(self):
+        g = self.make()
+        self.temp[0] = 71
+        g.tick()                              # PAUSE
+        self.now[0] += 45
+        g.tick()                              # timeout, still hot: RESUME, strike 1
+        self.assertEqual(g.strikes, 1)
+        g.tick()                              # hot again: PAUSE
+        self.now[0] += 45
+        with mock.patch.object(self.od, 'unload') as unload:
+            g.tick()                          # timeout, still hot: RESUME, strike 2 -> THERMAL-STOP
+            for _ in range(50):
+                if unload.called:
+                    break
+                time.sleep(0.02)
+            unload.assert_called_once_with('thermal')
+        self.assertEqual(self.names(), ['PAUSE', 'RESUME', 'PAUSE', 'RESUME', 'THERMAL-STOP'])
+        self.assertTrue(g.refuse())           # new generation requests: 503 until below pace limit
+        self.temp[0] = 70
+        self.assertTrue(g.refuse())
+        self.temp[0] = 55
+        self.assertFalse(g.refuse())
+        body = json.loads(mod.THERMAL_BODY)
+        self.assertEqual(body['error']['type'], 'thermal')
+
+    def test_thermal_abort_sends_503_thermal_to_a_waiting_client(self):
+        self.make()
+        a, b = socket.socketpair()
+        up1, up2 = socket.socketpair()
+        self.addCleanup(lambda: [s.close() for s in (a, b, up1, up2)])
+        with mock.patch.object(self.od, 'save_inflight'), mock.patch.object(socket, 'create_connection',
+                                                                            return_value=up1):
+            t = threading.Thread(target=self.od.relay, args=(a, b'POST /v1/chat/completions HTTP/1.1\r\n\r\n'),
+                                 kwargs={'limits': (0, 0), 'info': {}}, daemon=True)
+            t.start()
+            for _ in range(100):
+                if self.od.inflight:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(self.od.abort_all('thermal'), 1)
+            t.join(5)
+        b.settimeout(2)
+        self.assertIn(b'503', b.recv(4096))
+
+    def test_sigcont_goes_before_any_stop(self):
+        g = self.make()
+        self.temp[0] = 72
+        g.tick()                              # paused
+        self.assertEqual(self.sigs[-1][1], signal.SIGSTOP)
+        self.od.proc = mock.Mock(pid=4242, **{'poll.return_value': None, 'wait.return_value': 0})
+        self.od.unload('idle')                # idle / shutdown path
+        self.assertEqual([s for _, s in self.sigs], [signal.SIGSTOP, signal.SIGCONT, signal.SIGTERM])
+        self.assertFalse(g.paused)
+
+    def test_sigcont_before_unload_in_thermal_stop(self):
+        g = self.make()
+        self.temp[0] = 72
+        g.tick()
+        g.paused_pid = 4242
+        g.strikes = 1
+        self.now[0] += 45
+        with mock.patch.object(self.od, 'unload') as unload:
+            g.tick()
+            for _ in range(50):
+                if unload.called:
+                    break
+                time.sleep(0.02)
+        conts = [s for _, s in self.sigs].count(signal.SIGCONT)
+        self.assertGreaterEqual(conts, 1)
+        self.assertEqual([s for _, s in self.sigs][0], signal.SIGSTOP)
+
+    def test_guard_disabled_never_signals_or_waits(self):
+        g = self.make(env={'S22_LLAMA_GUARD': '0'})
+        self.temp[0] = 95
+        g.tick()
+        self.assertEqual(g.pace_wait(), 0.0)
+        self.assertFalse(g.refuse())
+        self.assertEqual(self.sigs, [])
+        self.assertEqual(self.events(), [])
+
+    def test_unreadable_zones_leave_guard_inert(self):
+        self.assertIsNone(mod.read_temp_c(('/nonexistent/zone0', '/nonexistent/zone1')))
+        g = self.make()
+        self.temp[0] = None
+        g.tick()
+        self.assertEqual(g.pace_wait(), 0.0)
+        self.assertEqual(self.sigs, [])
+
+    def test_env_defaults(self):
+        g = self.make()
+        self.assertEqual((g.pace_c, g.pace_max_s, g.pause_c, g.resume_c, g.pause_max_s), (62, 20, 69, 63, 45))
+        g = self.make(env={'S22_LLAMA_PAUSE_C': '58', 'S22_LLAMA_RESUME_C': '54'})
+        self.assertEqual((g.pause_c, g.resume_c), (58, 54))
 
 
 if __name__ == '__main__':

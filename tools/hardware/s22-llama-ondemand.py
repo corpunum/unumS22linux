@@ -65,6 +65,18 @@ on the CPU), and runs the real llama-server on 127.0.0.1:8091.
     Env knobs: S22_LLAMA_FIRST_S, S22_LLAMA_MAX_S, S22_LLAMA_RETRY_MAX, S22_LLAMA_RETRY_WINDOW_S
     (0 disables a limit).
 
+  * Thermal guard (2026-12-09, S22_LLAMA_GUARD=0 disables). The GPU profile (1 thread on cpu4, -ngl 99)
+    reaches 68 C BIG under continuous generation; only kernel trips (67/77 C) stood behind it. A 1 Hz
+    sampler reads max(thermal_zone0, thermal_zone1). PACE: a new generation request waits (at most
+    S22_LLAMA_PACE_MAX_S, 20) while the temp is >= S22_LLAMA_PACE_C (62). PAUSE: with a backend running and
+    temp >= S22_LLAMA_PAUSE_C (69) the backend's process group (the pid this proxy started) gets SIGSTOP; SIGCONT
+    when temp < S22_LLAMA_RESUME_C (63) or after S22_LLAMA_PAUSE_MAX_S (45). Resumed by timeout and still >= the
+    pause limit, twice in a row: the backend is stopped like the idle path does and the in-flight request gets
+    503 {"error":{"type":"thermal"}} (a stream already started is cut); new requests get the same 503 until the
+    temp is below the pace limit, so the caller falls back to the remote model. SIGCONT always goes first on
+    every stop/exit path. Events PACE / PAUSE / RESUME / THERMAL-STOP (with temp) go to ondemand.jsonl.
+    Thermal aborts do not charge the retry budget.
+
 Measured 2026-10-10 (sway, idle): unloading frees ~860 MB of MemAvailable and
 ~0.5-1 % of a core; temperature unchanged (31-32 C).
 
@@ -165,6 +177,143 @@ DEFAULT_ARGV = ['/usr/bin/python3', '/srv/s22/hardware/bin/s22-gpu-exec-isolated
                 '-m', '/models/Qwen3.5-0.8B-Q4_0.gguf', '-ngl', '99', '-t', '4', '-c', '16384', '-np', '1',
                 '-fa', 'on', '--cache-ram', '0', '--host', '127.0.0.1', '--port', str(BACKEND_PORT),
                 '--reasoning', 'off', '--no-webui']
+
+
+# -- thermal guard (see module doc)
+GUARD_ZONES = ('/sys/class/thermal/thermal_zone0/temp', '/sys/class/thermal/thermal_zone1/temp')
+
+
+def read_temp_c(zones=GUARD_ZONES) -> float | None:
+    """max over the readable zones in C, or None if none can be read (the guard is then inert)."""
+    best = None
+    for z in zones:
+        try:
+            with open(z) as f:
+                v = int(f.read().strip()) / 1000.0
+        except (OSError, ValueError):
+            continue
+        best = v if best is None else max(best, v)
+    return best
+
+
+def _env_f(env, name: str, default: float) -> float:
+    try:
+        return float(env.get(name, default))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+class ThermalGuard:
+    """PACE before a generation request, PAUSE/RESUME/THERMAL-STOP of the running backend. All time and
+    I/O is injected (temp_fn, clock, sleep, od.signal_group), so tests drive tick() with no threads."""
+
+    def __init__(self, od: 'OnDemand', env=None, temp_fn=read_temp_c, sleep=time.sleep, clock=time.monotonic):
+        env = os.environ if env is None else env
+        self.od, self.temp_fn, self.sleep, self.clock = od, temp_fn, sleep, clock
+        self.enabled = str(env.get('S22_LLAMA_GUARD', '1')).strip() != '0'
+        self.pace_c = _env_f(env, 'S22_LLAMA_PACE_C', 62)
+        self.pace_max_s = _env_f(env, 'S22_LLAMA_PACE_MAX_S', 20)
+        self.pause_c = _env_f(env, 'S22_LLAMA_PAUSE_C', 69)
+        self.resume_c = _env_f(env, 'S22_LLAMA_RESUME_C', 63)
+        self.pause_max_s = _env_f(env, 'S22_LLAMA_PAUSE_MAX_S', 45)
+        self.temp: float | None = None
+        self.paused_pid: int | None = None
+        self.paused_at = 0.0
+        self.strikes = 0
+        self.hot_hold = False          # after THERMAL-STOP: new generation requests get 503 until below pace_c
+        self.lock = threading.Lock()
+
+    def read(self) -> float | None:
+        t = self.temp_fn()
+        self.temp = t
+        return t
+
+    @property
+    def paused(self) -> bool:
+        return self.paused_pid is not None
+
+    def pace_wait(self) -> float:
+        """Before forwarding a new generation request: wait (<= pace_max_s) until below pace_c. Returns seconds waited."""
+        if not self.enabled:
+            return 0.0
+        t = self.read()
+        if t is None or (t < self.pace_c and not self.paused):
+            return 0.0
+        t0 = self.clock()
+        t_start = t
+        while self.clock() - t0 < self.pace_max_s:
+            self.sleep(1.0)
+            t = self.read()
+            if t is None or (t < self.pace_c and not self.paused):
+                break
+        waited = round(self.clock() - t0, 1)
+        self.od.log(event='PACE', temp=t_start, temp_end=t, waited_s=waited, pace_c=self.pace_c)
+        return waited
+
+    def refuse(self) -> bool:
+        """True while a THERMAL-STOP hold is in force (new generation requests are answered 503 thermal)."""
+        if not (self.enabled and self.hot_hold):
+            return False
+        t = self.read()
+        if t is not None and t < self.pace_c:
+            self.hot_hold = False
+        return self.hot_hold
+
+    def tick(self) -> None:
+        """One 1 Hz step: pause a hot backend, resume a paused one, or stop it for good."""
+        if not self.enabled:
+            return
+        t = self.read()
+        if t is None:
+            return
+        with self.lock:
+            proc = self.od.proc
+            pid = proc.pid if proc is not None and proc.poll() is None else None
+            now = self.clock()
+            if self.paused_pid is not None and pid != self.paused_pid:
+                self.paused_pid = None                 # the backend is gone (exit, unload): nothing to resume
+            if self.paused_pid is None:
+                if pid is not None and t >= self.pause_c:
+                    if self.od.signal_group(pid, signal.SIGSTOP):
+                        self.paused_pid, self.paused_at = pid, now
+                        self.od.log(event='PAUSE', temp=t, pid=pid, pause_c=self.pause_c, strikes=self.strikes)
+                elif t < self.pause_c:
+                    self.strikes = 0
+                return
+            waited = now - self.paused_at
+            if t < self.resume_c or waited >= self.pause_max_s:
+                still_hot = t >= self.pause_c
+                self.od.signal_group(self.paused_pid, signal.SIGCONT)
+                self.od.log(event='RESUME', temp=t, pid=self.paused_pid, paused_s=round(waited, 1),
+                            reason='cooled' if t < self.resume_c else 'timeout')
+                self.paused_pid = None
+                self.strikes = self.strikes + 1 if still_hot else 0
+                if self.strikes >= 2:
+                    self.strikes = 0
+                    self.thermal_stop(t)
+
+    def thermal_stop(self, t: float) -> None:
+        self.od.signal_group(self.od.proc.pid if self.od.proc else 0, signal.SIGCONT)
+        self.hot_hold = True
+        n = self.od.abort_all('thermal')
+        self.od.log(event='THERMAL-STOP', temp=t, aborted=n)
+        threading.Thread(target=self.od.unload, args=('thermal',), daemon=True).start()
+
+    def loop(self, stop: threading.Event) -> None:
+        while not stop.wait(1.0):
+            try:
+                self.tick()
+            except Exception as e:  # noqa: BLE001  the guard must never die
+                self.od.log(event='guard_error', error=str(e)[:200])
+
+
+def pin_cpus_fn(cpus: set[int]):
+    def pin() -> None:
+        try:
+            os.sched_setaffinity(0, cpus)
+        except OSError:
+            pass
+    return pin
 
 
 def backend_argv(cfg_path: Path = KEEPALIVE_CONFIG) -> list[str]:
@@ -518,6 +667,10 @@ def cmdline(pid: int) -> str:
         return ''
 
 
+THERMAL_BODY = json.dumps({'error': {'type': 'thermal', 'message': 's22-llama-ondemand: phone too hot, local model '
+                           'stopped; use the remote model'}}).encode()
+
+
 def http_response(status: str, body: bytes, ctype: str = 'application/json') -> bytes:
     return (f'HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {len(body)}\r\n'
             'Connection: close\r\n\r\n').encode() + body
@@ -528,8 +681,10 @@ class OnDemand:
                  hold: Path = HOLD, state: Path = STATE, start_timeout_s: float = 120, clock=time.monotonic,
                  mid_cap: tuple[Path, int] | None = (MID_MAX_FREQ, MID_CAP_KHZ), preexec=pin_cool_cpus,
                  lean: bool | None = None, first_s: float | None = None, max_s: float | None = None,
-                 retry_max: int | None = None, retry_window_s: float | None = None):
+                 retry_max: int | None = None, retry_window_s: float | None = None,
+                 guard_env=None, temp_fn=read_temp_c, guard_sleep=time.sleep, sig_fn=None):
         self.preexec = preexec
+        self.sig_fn = sig_fn or os.killpg
         self.first_s = REQ_FIRST_S if first_s is None else first_s
         self.max_s = REQ_MAX_S if max_s is None else max_s
         self.retry_max = RETRY_MAX if retry_max is None else retry_max
@@ -549,6 +704,7 @@ class OnDemand:
         self.count_lock = threading.Lock()
         self.active = 0
         self.inhibit_path = AUTOSLEEP_INHIBIT
+        self.guard = ThermalGuard(self, env=guard_env, temp_fn=temp_fn, sleep=guard_sleep, clock=clock)
         self.last_use = clock()
         self.cache: dict[str, bytes] = {}
         self.loads = 0
@@ -635,6 +791,7 @@ class OnDemand:
             c = cmdline(pid)
             if not mine and c and (marker in c or 'llama-server' in c):
                 try:
+                    os.killpg(pid, signal.SIGCONT)       # a stopped group would not get the SIGTERM
                     os.killpg(pid, signal.SIGTERM)
                     for _ in range(50):
                         time.sleep(0.1)
@@ -660,6 +817,17 @@ class OnDemand:
             self.log(event='interrupted', rid=rid, key=r.get('key'), age_s=round(time.time() - float(r.get('t0', 0)), 1))
         self.save_json('active.json', {})
         return out
+
+    def signal_group(self, pgid: int, sig: int) -> bool:
+        """Signal the backend's own process group (the pid this proxy started). No locks: the guard must be able
+        to SIGCONT while ensure_backend holds self.lock polling a stopped backend."""
+        if not pgid:
+            return False
+        try:
+            self.sig_fn(pgid, sig)
+            return True
+        except (ProcessLookupError, PermissionError):
+            return False
 
     def abort_all(self, reason: str) -> int:
         with self.inflight_lock:
@@ -702,7 +870,9 @@ class OnDemand:
                 'current': (self.index.get('current') or '')[:12], 'warming': bool(self.warming),
                 'limits': {'first_s': self.first_s, 'max_s': self.max_s, 'retry_max': self.retry_max,
                            'retry_window_s': self.retry_window_s},
-                'inflight': len(self.inflight), 'budget_keys': len(self.budget)}
+                'inflight': len(self.inflight), 'budget_keys': len(self.budget),
+                'guard': {'enabled': self.guard.enabled, 'temp': self.guard.temp, 'paused': self.guard.paused,
+                          'hold': self.guard.hot_hold}}
 
     # -- cool profile: cap the mid cluster while the model is loaded
     def cap_clock(self) -> None:
@@ -791,15 +961,17 @@ class OnDemand:
                 self.restore_clock()      # e.g. the guardian stopped the server
                 return
             pid = self.proc.pid
+            self.signal_group(pid, signal.SIGCONT)   # never leave (or kill) a stopped group: SIGCONT first
+            self.guard.paused_pid = None
             try:
-                os.killpg(pid, signal.SIGTERM)       # its own session: exact process group
+                self.sig_fn(pid, signal.SIGTERM)     # its own session: exact process group
             except ProcessLookupError:
                 pass
             try:
                 self.proc.wait(10)
             except subprocess.TimeoutExpired:
                 try:
-                    os.killpg(pid, signal.SIGKILL)
+                    self.sig_fn(pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
                 self.proc.wait(5)
@@ -1100,8 +1272,13 @@ class OnDemand:
                     'the last %d min on the phone CPU model (time limit); not retrying it' % (
                         n_fail, self.retry_window_s // 60)}}).encode()))
                 return
+            if gen and self.guard.refuse():
+                conn.sendall(http_response('503 Service Unavailable', THERMAL_BODY))
+                return
             self.busy(+1)
             self.last_use = self.clock()
+            if gen:
+                self.guard.pace_wait()
             t_req = self.clock()
             info: dict = {}
             try:
@@ -1124,7 +1301,9 @@ class OnDemand:
                     limits = (self.first_s if STREAM_RE.search(head.partition(b'\r\n\r\n')[2][:65536] + head[-4096:])
                               else 0, self.max_s)
                 first = self.relay(conn, head, limits=limits, info=info, rkey=rkey)
-                if info.get('aborted'):
+                if info.get('aborted') == 'thermal':
+                    self.log(event='request_abort', reason='thermal', after_s=info.get('after_s'), sent=info.get('sent'))
+                elif info.get('aborted'):
                     self.budget_record(rkey, failed=True)
                     self.log(event='request_abort', reason=info['aborted'], after_s=info.get('after_s'), key=rkey,
                              user=self.last_user, sent=info.get('sent'), failures=self.budget_count(rkey))
@@ -1274,7 +1453,12 @@ class OnDemand:
                     return
                 el = self.clock() - t0
                 info.update(aborted=reason, after_s=round(el, 1), sent=bool(info.get('sent')))
-                if not info.get('sent'):
+                if not info.get('sent') and reason == 'thermal':
+                    try:
+                        client.sendall(http_response('503 Service Unavailable', THERMAL_BODY))
+                    except OSError:
+                        pass
+                elif not info.get('sent'):
                     msg = ('s22-llama-ondemand: local model request stopped after %.0f s (%s); the phone CPU model '
                            'is too slow for this request' % (el, reason))
                     try:
@@ -1371,13 +1555,18 @@ class OnDemand:
         stop = threading.Event()
         reaped = self.reap_previous()
         threading.Thread(target=self.idle_loop, args=(stop,), daemon=True).start()
+        if self.guard.enabled:
+            threading.Thread(target=self.guard.loop, args=(stop,), daemon=True).start()
         self.log(event='start', pid=os.getpid(), idle_s=self.idle_s, argv=self.argv, precache=self.precache,
-                 limits=self.status()['limits'], reaped=reaped)
+                 limits=self.status()['limits'], reaped=reaped,
+                 guard=self.status()['guard'])
         if warm_start:
             threading.Thread(target=self.warm_on_start, daemon=True).start()
 
         def bye(*_):
             stop.set()
+            if self.proc is not None:
+                self.signal_group(self.proc.pid, signal.SIGCONT)   # lock-free: never exit leaving a stopped backend
             self.unload('shutdown')
             os._exit(0)
         signal.signal(signal.SIGTERM, bye)
@@ -1395,10 +1584,12 @@ def main(argv=None) -> int:
                     help='after boot restore (or build) the current prefix slot; the idle unload still applies')
     ap.add_argument('--idle-s', type=float, default=float(os.environ.get('S22_LLAMA_IDLE_S', 600)))
     # test instance (fault injection on other ports; never touches the real :8090/:8091 or the CPU clock cap)
-    ap.add_argument('--port', type=int, default=LISTEN[1])
-    ap.add_argument('--backend-port', type=int, default=BACKEND_PORT)
-    ap.add_argument('--backend-argv', help='JSON list: backend command (default: keepalive llama_backend)')
-    ap.add_argument('--state', default=str(STATE))
+    # env defaults (S22_LLAMA_PORT, _BACKEND_PORT, _BACKEND_ARGV, _STATE) so a side instance needs no flags
+    ap.add_argument('--port', type=int, default=int(os.environ.get('S22_LLAMA_PORT', LISTEN[1])))
+    ap.add_argument('--backend-port', type=int, default=int(os.environ.get('S22_LLAMA_BACKEND_PORT', BACKEND_PORT)))
+    ap.add_argument('--backend-argv', default=os.environ.get('S22_LLAMA_BACKEND_ARGV') or None,
+                    help='JSON list: backend command (default: keepalive llama_backend)')
+    ap.add_argument('--state', default=os.environ.get('S22_LLAMA_STATE', str(STATE)))
     ap.add_argument('--first-s', type=float)
     ap.add_argument('--max-s', type=float)
     a = ap.parse_args(argv)
@@ -1424,10 +1615,16 @@ def main(argv=None) -> int:
         return 2
     kw = {}
     if test:
+        # S22_LLAMA_CPUS=4 pins the side backend; S22_LLAMA_MID_CAP=1 applies the production mid-cluster clock cap
+        cpus = {int(c) for c in os.environ.get('S22_LLAMA_CPUS', '').split(',') if c.strip().isdigit()}
         kw = dict(argv=[str(x) for x in json.loads(a.backend_argv)], backend_port=a.backend_port,
-                  state=Path(a.state), mid_cap=None, preexec=None, hold=Path(a.state) / 'hold')
-    OnDemand(idle_s=a.idle_s, first_s=a.first_s, max_s=a.max_s, **kw).serve(
-        listen=(LISTEN[0], a.port), warm_start=a.warm_on_start and not test)
+                  state=Path(a.state), preexec=pin_cpus_fn(cpus) if cpus else None, hold=Path(a.state) / 'hold')
+        if os.environ.get('S22_LLAMA_MID_CAP') != '1':
+            kw['mid_cap'] = None
+    od = OnDemand(idle_s=a.idle_s, first_s=a.first_s, max_s=a.max_s, **kw)
+    if test:
+        od.inhibit_path = Path(a.state) / 'autosleep-inhibit'      # never touch production's inhibit file
+    od.serve(listen=(LISTEN[0], a.port), warm_start=a.warm_on_start and not test)
     return 0
 
 
