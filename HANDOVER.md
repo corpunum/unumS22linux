@@ -9,6 +9,26 @@ Owner session: `s-s22linux` (Claude Code, long-lived). Orchestrator: `corpunum-8
 Private access details (tailnet name, SSH options, allowlists) live in an untracked `local.env`
 (see `s22-local.env.example`) and in the owner's private notes, never here.
 
+## STATE NOW (2026-12-10 03:00 EET, s-s22linux; current parent/orchestrator session: corpunum-138)
+Read this section first. Dated sections further down are history in time order; where they say "CPU-only", "switch NOT done" or "waiting for 138", this section wins.
+- **Local LLM in production (since 12-10 ~01:10):** heretic Gemma-4 E2B Q4_0 + MTP draft on Vulkan, 1 thread pinned to cpu4, behind `s22-llama-ondemand` (front 8090, backend 8091 on demand) with a thermal guard: pace new requests at 62 C, SIGSTOP the backend at 69 C, resume below 63 C, two trips = stop + HTTP 503 `thermal` for up to 120 s. Guard + SIGTERM fix are shipped green on main.
+- **Speech:** `s22-say` default engine is the rig voice; the phone-side Piper voice (el-antonis) is the fallback and now runs 2 threads on cpus 5-6 (was 4 threads on 4-7, which reached 86-88 C).
+- **Who uses the local model:** only OpenUnum on the phone (provider `llama-cpp-local`), as the FIRST FALLBACK after the default cloud model (openai/gpt-6-luna), or when the shell's "local" choice is picked. Voice scripts (s22-assistant, s22-sip, s22-converse) call OpenUnum on 18880, never 8090.
+- **Measured after the switch** (12 voice-like turns, driver against 8090 + real s22-say): first audio EN 4.2 s / GR 5.4 s, peak 69 C, 1 pause of 1 s, no 503; decode ~13 tok/s (CPU path ~10). Earlier CPU-path first audio 3.7 / 5.6 s with 86-88 C peaks was a different test method: the first-audio delta is UNVERIFIED. Default cloud path: 4.7 / 5.0 s.
+- **Rollback:** on the phone restore `/srv/s22/hardware/bin/s22-llama-ondemand`, `/srv/s22/hardware/bin/s22-say` and `/srv/s22/state/keepalive/config.json` from their `.bak-20261210` copies, send ONE SIGTERM to the wrapper pid (keepalive respawns it in ~15 s), check `curl 127.0.0.1:8090/health`.
+- **How-to and traps:** `docs/runbooks/s22-capped-job.md` (heat-capped jobs, LLM bench, side-port wrapper, cleanup) and "How to work on it" below. Results on the rig: `~/.cache/s-s22linux/` (reports, jsonl); on the phone: `/srv/s22/models-bench/results/` and `guardtest/results/`. The wiki handoff `~/.cache/s-s22linux/handoff-20261209-1539/` is SUPERSEDED by this section.
+- **Recommendation sent to 138 (U-2654d12c):** keep this model, quant and engine (quality 5/5 EN, 4/5 GR, 2/2 tool calls, 0/3 refusals; smaller models failed Greek; lower quants are slower here; Inkling-2-Mini is too big and its licence forbids the uncensored variant). Keep cloud default with local as fallback unless the owner wants local-first; local-first needs item 2 below settled.
+
+### Open items (all hub key U-2654d12c, owner s-s22linux unless stated)
+1. Decision with 138: keep or roll back the Piper thread change. Trigger: 138 reply.
+2. UNVERIFIED on the caller side: what OpenUnum does when 8090 answers 503 `thermal` or stalls (its provider throws on 503; first-token cap 120 s, stream-idle 120 s; whether it then tries the next fallback or fails the turn was not found in `agent.mjs`). A guard pause sends no bytes for up to 45 s (no SSE keepalive). Test with a forced-hot side instance before making the local model the default.
+3. Unexplained measurements: production ~1 tok/s slower than the side port with identical flags; Piper synthesis 0.9 s slower while the LLM generates; one stray process seen once after SIGTERM mid-stream (capture `/proc/PID/cmdline` if it recurs); backend pid 7513 was once seen with its main thread on cpus 0-7 (the reloaded pid had all 13 threads on cpu4).
+4. Cheap speed option not applied: skip `s22_loudnorm.py` for the first sentence (about -0.25 s first audio).
+5. Not done from the owner task: base Inkling IQ1_S run (needs a newer llama.cpp build for the Android-compat rootfs), newer llama.cpp, MNN/Strata engines, battery drain over a long window. Trigger: 138 asks.
+6. Watchdog (`/srv/s22/rust-trial/watchdog.sh`): no boot launcher, dead after a reboot (start line in the runbook); the old SIGSTOP-under-heat case never reproduced.
+7. Phone leftovers to delete when the model question is closed: `/srv/s22/models-bench/dl-20261209/` (6 GGUFs), `guardtest/` files, OpenUnum session `e2e-bench-1796851458`.
+8. Ship: s22-say change, runbook and HANDOVER commits queued with unumship (repo unumS22linux); confirm with `unumship status --json`; if local main diverges from origin after a ship, `git rebase origin/main`.
+
 ## Layout on the phone
 - The host runs from the Android ramdisk; the Arch userland is a chroot at `/mnt/omarchy-trial`.
 - OpenUnum runs **inside the chroot** (`/opt/openunum`, branch `device/s22`) on port 18880. It cannot see `/srv/s22`.
@@ -321,16 +341,4 @@ once and batch deploys (its backoff doubles); never put a service's process name
 - First audio: real s22-say for a 12-word sentence = synthesis ~1.9 s + s22_loudnorm.py 0.2-0.3 s (pure Python, unpinned, lands on cpu7/cpu4). While the LLM generates, synthesis rises to 2.65-2.94 s (cause not found). Cheap option NOT applied: skip loudnorm for the first sentence (about -0.25 s, costs level matching on that chunk).
 - Heat: only one of 12 production turns reached 69 C (long Greek answer, 6 sentences); zone1 69 C happened on the side port too.
 - Runbook added: docs/runbooks/s22-capped-job.md (commit 72687879): heat-capped jobs, LLM bench, side-port wrapper, traps, cleanup. Note: Alpine has no taskset; it exists only in the speech chroot.
-
-### STATE NOW (2026-12-10 02:20 EET)
-- Production on the phone: guarded Vulkan llama (heretic Gemma-4 E2B Q4_0 + MTP draft, 1 thread on cpu4, guard pace 62 / pause 69 / resume 63 C) and Piper 2 threads on cpus 5-6. Wrapper pid was 7108. Rollback: restore the three *.bak-20261210 files (wrapper, s22-say, keepalive config.json), one SIGTERM to the wrapper pid, check `curl 127.0.0.1:8090/health`.
-- Numbers: first audio EN 4.2 s / GR 5.4 s, peak 69 C, decode ~13 tok/s alone-or-overlapped median; before: 3.7 / 5.6 s, 86-88 C, ~10 tok/s. Default OpenUnum path (Luna): 4.7 / 5.0 s.
-- Recommendation given to 138: keep this model + quant + engine (best measured: quality 5/5 EN, 4/5 GR, 2/2 tool calls, 0/3 refusals); local-first with Luna fallback when the guard answers 503 thermal; nothing smaller was both faster and usable in Greek; lower quants are slower on this phone.
-- Open items, owner s-s22linux unless stated:
-  1. U-2654d12c: 138 may ask for a Piper-only rollback (English first audio is 0.5 s slower than before). Trigger: 138 reply.
-  2. Not done from the owner task: base Inkling IQ1_S run (needs a newer llama.cpp build for the Android-compat rootfs, not cheap: skipped), newer llama.cpp, MNN/Strata engines, battery drain over a long window. Trigger: 138 asks.
-  3. Unexplained: ~1 tok/s production gap; Piper 0.9 s slower while the LLM generates; one stray process seen once after SIGTERM mid-stream (capture /proc/PID/cmdline if it recurs).
-  4. Guard gaps: no SSE keepalive during a pause; thermal-stop 503 never seen with the real backend (only in tests).
-  5. Watchdog: no boot launcher (dead after reboot, start line in the runbook); the old SIGSTOP-under-heat case never reproduced.
-  6. Phone leftovers: /srv/s22/models-bench/dl-20261209/ (6 downloaded GGUFs, delete when the model question is closed), guardtest/ files, OpenUnum session e2e-bench-1796851458.
-  7. Ship: commits up to this entry queued with unumship (repo unumS22linux); check `unumship status --json`.
+- STATE NOW and the open items moved to the top of this file (section 'STATE NOW').
