@@ -241,3 +241,13 @@ once and batch deploys (its backoff doubles); never put a service's process name
 - Engines: llama.cpp b30266 in the Android-compat rootfs is what works today (chroot via /srv/s22/hardware/bin/s22-gpu-exec-isolated, drops to uid 1000). MNN-LLM and Strata (github.com/Niko1221/Strata, MIT, GPU-first, CPU-only ARM unverified) would need cross-builds for that rootfs: only after the llama numbers are in.
 - Ship: 5 commits (watchdog child-PID sampling + HANDOVER) queued in unumship 12-09 (`unumship status --json`, repo unumS22linux); local main was rebased onto origin/main first. This entry is a new local commit: request it with --chain range.
 - Watchdog open items unchanged: boot launcher, SIGSTOP under heat unreproduced (PAUSE path never fired), s22-capped-job runbook to write. HANDOVER must be complete for the Agy seed by 12-10 18:00 EET.
+
+## 2026-12-09 ~19:30 EET: Inkling decision + speed bench of 6 small uncensored files (U-2654d12c)
+- 138 decision 18:55 EET (unumbeat m-77deffea97febdd0): option 1, no uncensored Inkling; base Inkling IQ1_S falsification run only if a llama build is cheap; main effort = small uncensored models on Vulkan, Q3/Q2 heretic Gemma, newer llama.cpp; judge EN+Greek, tool calls, time to first word, heat; keep bench.py's guard; report a table (model, tok/s, first-word time, quality, temperature).
+- Bench done (rows 98-109 of /srv/s22/models-bench/results/bench.jsonl, queue q-20261209.jsonl, llama b30266, pp512/tg128, n=1 each, all status ok). prefill/decode tok/s, peak BIG C:
+  - LFM2.5-1.2B heretic Q4_0: cpu2 69.7/18.8 (50 C); vk1 320.3/37.7 (57 C). Q3_K_M: cpu2 15.0/11.2; vk1 262.7/31.0.
+  - Huihui-Qwen3.5-2B Q4_0: cpu2 41.7/9.0 (43 C); vk1 218.5/20.3 (55 C). IQ3_M: cpu2 4.7/3.6; vk1 193.1/17.8.
+  - LFM2.5-2.6B heretic Q4_K_S: cpu2 20.8/8.1 (52 C); vk1 114.8/14.0 (61 C). Q3_K_M: cpu2 6.3/5.0; vk1 99.5/12.5.
+- Findings: Vulkan (1 thread + GPU) gives ~2x decode and 4-5x prefill over 2 CPU threads; Q3/IQ3 quants are SLOWER than Q4_0 on both paths (no speed gain from lower quant on this build), so low quant only saves RAM. Production still runs CPU-only.
+- Files are hard-linked into /srv/s22/models-bench/ and the chroot models-bench dir (link count 3).
+- Next: quality + time-to-first-word on Vulkan llama-server for LFM2.5-1.2B heretic Q4_0, Qwen3.5-2B Q4_0, LFM2.5-2.6B Q4_K_S vs production heretic Gemma + MTP; then 5-min soak + battery; then report 3.
