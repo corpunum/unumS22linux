@@ -183,8 +183,12 @@ DEFAULT_ARGV = ['/usr/bin/python3', '/srv/s22/hardware/bin/s22-gpu-exec-isolated
 GUARD_ZONES = ('/sys/class/thermal/thermal_zone0/temp', '/sys/class/thermal/thermal_zone1/temp')
 
 
-def read_temp_c(zones=GUARD_ZONES) -> float | None:
-    """max over the readable zones in C, or None if none can be read (the guard is then inert)."""
+def read_temp_c(zones=None) -> float | None:
+    """max over the readable zones in C, or None if none can be read (the guard is then inert).
+    S22_LLAMA_TEMP_PATHS (colon separated) replaces the zone files, for tests."""
+    if zones is None:
+        env = os.environ.get('S22_LLAMA_TEMP_PATHS')
+        zones = tuple(p for p in env.split(':') if p) if env else GUARD_ZONES
     best = None
     for z in zones:
         try:
@@ -275,7 +279,7 @@ class ThermalGuard:
 
     def tick(self) -> None:
         """One 1 Hz step: pause a hot backend, resume a paused one, or stop it for good."""
-        if not self.enabled:
+        if not self.enabled or self.od.shutting_down:
             return
         t = self.read()
         stop_t = None
@@ -709,6 +713,7 @@ class OnDemand:
                  guard_env=None, temp_fn=read_temp_c, guard_sleep=time.sleep, sig_fn=None):
         self.preexec = preexec
         self.sig_fn = sig_fn or os.killpg
+        self.shutting_down = False
         self.first_s = REQ_FIRST_S if first_s is None else first_s
         self.max_s = REQ_MAX_S if max_s is None else max_s
         self.retry_max = RETRY_MAX if retry_max is None else retry_max
@@ -853,6 +858,32 @@ class OnDemand:
         except (ProcessLookupError, PermissionError):
             return False
 
+    def emergency_stop(self) -> None:
+        """SIGTERM/SIGINT path. Takes NO lock (a request thread may hold self.lock for minutes, waiting on a
+        stopped backend, and this runs in a signal handler on the main thread): SIGCONT, TERM, KILL after the
+        usual grace, restore the clock cap. Bounded to ~15 s."""
+        self.shutting_down = True
+        proc = self.proc
+        if proc is not None and proc.poll() is None:
+            pid = proc.pid
+            self.signal_group(pid, signal.SIGCONT)   # first: a stopped group never handles SIGTERM
+            self.signal_group(pid, signal.SIGTERM)
+            self.signal_group(pid, signal.SIGCONT)   # again, in case a guard tick re-stopped it in between
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                self.signal_group(pid, signal.SIGKILL)
+                try:
+                    proc.wait(4)
+                except subprocess.TimeoutExpired:
+                    pass
+            self.log(event='unload', pid=pid, reason='shutdown')
+        self.restore_clock()
+        try:
+            (self.state / 'backend.json').unlink()
+        except OSError:
+            pass
+
     def abort_all(self, reason: str) -> int:
         with self.inflight_lock:
             fns = [r['abort'] for r in self.inflight.values() if r.get('abort')]
@@ -934,11 +965,13 @@ class OnDemand:
 
     def ensure_backend(self, want_key: str | None = None) -> bool:
         with self.lock:
+            if self.shutting_down:
+                return False
             if self.running() and self.guard.paused:
                 # SIGSTOPped by the thermal guard: /health cannot answer. Wait for the resume and relay; do not
                 # run refresh_cache/restore_slot over the slot of a request that is still streaming.
                 end = time.monotonic() + self.guard.pause_max_s + 10
-                while self.running() and self.guard.paused and time.monotonic() < end:
+                while self.running() and self.guard.paused and not self.shutting_down and time.monotonic() < end:
                     time.sleep(0.2)
                 if self.running():
                     return True
@@ -968,6 +1001,8 @@ class OnDemand:
                     self.refresh_cache()
                     self.restore_slot(want_key)
                     return True
+                if self.shutting_down:
+                    return False
                 if not self.running():
                     self.log(event='load_failed', rc=self.proc.returncode)
                     self.restore_clock()
@@ -1621,9 +1656,10 @@ class OnDemand:
 
         def bye(*_):
             stop.set()
-            if self.proc is not None:
-                self.signal_group(self.proc.pid, signal.SIGCONT)   # lock-free: never exit leaving a stopped backend
-            self.unload('shutdown')
+            t = threading.Timer(18, os._exit, args=(0,))      # hard deadline whatever happens below
+            t.daemon = True
+            t.start()
+            self.emergency_stop()
             os._exit(0)
         signal.signal(signal.SIGTERM, bye)
         signal.signal(signal.SIGINT, bye)

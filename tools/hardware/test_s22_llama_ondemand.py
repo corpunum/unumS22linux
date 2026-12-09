@@ -1051,6 +1051,73 @@ class ThermalGuardTest(unittest.TestCase):
         self.od.unload('x')
         self.assertFalse(g.paused)
 
+    def test_emergency_stop_with_lock_held_and_backend_paused(self):
+        """The SIGTERM handler used to call unload(), which needs self.lock; a request thread held it."""
+        g = self.make()
+        g.paused_pid = 4242
+        self.od.proc = mock.Mock(pid=4242, **{'poll.return_value': None, 'wait.return_value': 0})
+        self.od.lock.acquire()                 # as ensure_backend does while it waits on the paused backend
+        try:
+            done = threading.Event()
+            threading.Thread(target=lambda: (self.od.emergency_stop(), done.set()), daemon=True).start()
+            self.assertTrue(done.wait(5), 'emergency_stop blocked on self.lock')
+        finally:
+            self.od.lock.release()
+        sigs = [s for _, s in self.sigs]
+        self.assertEqual(sigs[0], signal.SIGCONT)
+        self.assertIn(signal.SIGTERM, sigs)
+        self.assertTrue(self.od.shutting_down)
+        self.temp[0] = 90
+        g.tick()                               # no re-pause once shutting down
+        self.assertNotIn(signal.SIGSTOP, sigs[3:])
+
+    def test_sigterm_while_backend_paused_exits_fast_and_leaves_no_child(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__('shutil').rmtree(d, ignore_errors=True))
+        tf = d / 'temp'
+        tf.write_text('80000\n')
+        port, bport = free_port(), free_port()
+        env = dict(os.environ, S22_LLAMA_GUARD='1', S22_LLAMA_TEMP_PATHS=str(tf), S22_LLAMA_PACE_MAX_S='1')
+        w = subprocess.Popen([sys.executable, str(HERE / 's22-llama-ondemand.py'), 'serve', '--port', str(port),
+                              '--backend-port', str(bport), '--state', str(d / 'st'),
+                              '--backend-argv', json.dumps(['sleep', '600'])], env=env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: w.poll() is None and w.kill())
+        for _ in range(100):
+            try:
+                socket.create_connection(('127.0.0.1', port), 0.2).close()
+                break
+            except OSError:
+                time.sleep(0.1)
+        # a request: loads `sleep` (never healthy), holding the proxy's lock in ensure_backend
+        threading.Thread(target=lambda: _try_post(port), daemon=True).start()
+        log = d / 'st' / 'ondemand.jsonl'
+        bpid = None
+        for _ in range(150):
+            time.sleep(0.2)
+            txt = log.read_text() if log.exists() else ''
+            if '"PAUSE"' in txt:
+                bpid = [json.loads(ln)['pid'] for ln in txt.splitlines() if '"PAUSE"' in ln][0]
+                break
+        self.assertIsNotNone(bpid, 'guard never paused the fake backend')
+        self.assertIn('State:\tT', Path(f'/proc/{bpid}/status').read_text())
+        t0 = time.time()
+        w.send_signal(signal.SIGTERM)
+        w.wait(15)
+        self.assertLess(time.time() - t0, 15)
+        time.sleep(0.3)
+        alive = Path(f'/proc/{bpid}/status').exists() and 'Z' not in Path(f'/proc/{bpid}/status').read_text().split('State:')[1][:4]
+        self.assertFalse(alive, 'backend left behind')
+
+
+def _try_post(port):
+    try:
+        req = urllib.request.Request(f'http://127.0.0.1:{port}/v1/chat/completions', data=b'{"messages":[]}',
+                                     headers={'Content-Type': 'application/json'})
+        urllib.request.urlopen(req, timeout=60).read()
+    except Exception:  # noqa: BLE001
+        pass
+
 
 if __name__ == '__main__':
     unittest.main()
