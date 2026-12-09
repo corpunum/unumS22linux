@@ -168,8 +168,14 @@ neural_tts() {  # $1 = wav path inside the chroot, $2 = text
     *) return 1;;
   esac
   out=$1 text=$2; shift 2
-  timeout 120 chroot "$CHROOT" taskset -c 4-7 $TTS/bin/sherpa-onnx-offline-tts \
-    --num-threads=4 --sid="$SID" "$@" --output-filename="$out" "$text" >/dev/null 2>&1 &&
+  # Piper voices (el-*, piper): 2 threads on cores 5-6. 4 threads on 4-7 drove the big-core sensor to 86-88 C
+  # next to the local LLM (phone test 2026-12-10: peak 62 C, real-time factor 0.98). Other engines unchanged.
+  case "$ENGINE" in
+    el-*|piper) NT=2; CPUSET=5-6;;
+    *) NT=4; CPUSET=4-7;;
+  esac
+  timeout 120 chroot "$CHROOT" taskset -c $CPUSET $TTS/bin/sherpa-onnx-offline-tts \
+    --num-threads=$NT --sid="$SID" "$@" --output-filename="$out" "$text" >/dev/null 2>&1 &&
     [ -s "$CHROOT$out" ]
 }
 
