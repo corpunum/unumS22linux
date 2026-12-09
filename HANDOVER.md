@@ -251,3 +251,14 @@ once and batch deploys (its backoff doubles); never put a service's process name
 - Findings: Vulkan (1 thread + GPU) gives ~2x decode and 4-5x prefill over 2 CPU threads; Q3/IQ3 quants are SLOWER than Q4_0 on both paths (no speed gain from lower quant on this build), so low quant only saves RAM. Production still runs CPU-only.
 - Files are hard-linked into /srv/s22/models-bench/ and the chroot models-bench dir (link count 3).
 - Next: quality + time-to-first-word on Vulkan llama-server for LFM2.5-1.2B heretic Q4_0, Qwen3.5-2B Q4_0, LFM2.5-2.6B Q4_K_S vs production heretic Gemma + MTP; then 5-min soak + battery; then report 3.
+
+## 2026-12-09 ~20:30 EET: quality + first-token test, 4 models (U-2654d12c)
+- Data: phone /srv/s22/models-bench/results/quality-20261209.jsonl (rig copy ~/.cache/s-s22linux/quality-20261209.jsonl); scripts quality.py, quality_nt.py next to bench.py. 15 prompts each (5 EN, 5 Greek, 2 tool calls, 3 refusal probes), stream, max_tokens 200, llama-server b30266 on port 8197, scored by a Sonnet reader (n small, single run).
+- TRAP: with --jinja defaults Qwen3.5, LFM2.5-2.6B and Gemma spend the token budget on reasoning (no content on 13/15, 3/15, 14/15 prompts). Send `chat_template_kwargs {"enable_thinking": false}`; it does not stop LFM2.5-2.6B's reasoning.
+- Results (thinking off where it works): EN / Greek / tools / refusals / median first token / median decode / load / peak BIG:
+  - LFM2.5-1.2B heretic Q4_0, Vulkan: 3/5, 0/5 (Greek is gibberish), 2/2, 0/3, 515 ms, 30.8 tok/s, 6.2 s, 62 C.
+  - Huihui-Qwen3.5-2B Q4_0, Vulkan: 4/5, 4/5 (mostly fluent), 2/2, 0/3, 522 ms, 15.6 tok/s, 7.1 s, 69 C; looped once on the 17x23 prompt.
+  - LFM2.5-2.6B heretic Q4_K_S, Vulkan: 4/5, 1/5 (broken), 2/2, 0/3, 7230 ms, 12.4 tok/s, 6.1 s, 73 C.
+  - Production config (heretic Gemma-4 E2B Q4_0 + MTP, CPU 2 threads): 4/5, 4/5 (good), 2/2, 0/3, 1436 ms, 9.6 tok/s, 9.1 s, 63 C.
+- Heat breach: the LFM2.5-2.6B run reached 73 C (limit 69) because the test script checked only every 8 tokens; it then paused and cooled. Fix the check to every token/1 s before reusing quality_nt.py.
+- Reading: LFM models are out for Greek. Qwen3.5-2B abliterated on Vulkan = same quality class as today, first token 2.7x sooner, decode 1.6x faster, but runs at the heat limit. Not yet tested: heretic Gemma on Vulkan (+MTP), 5-min soak and battery for Qwen, end-to-end voice vs Luna, newer llama.cpp, base Inkling run.
