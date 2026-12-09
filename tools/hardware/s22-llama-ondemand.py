@@ -221,6 +221,10 @@ class ThermalGuard:
         self.paused_at = 0.0
         self.strikes = 0
         self.hot_hold = False          # after THERMAL-STOP: new generation requests get 503 until below pace_c
+        self.hot_hold_at = 0.0
+        self.hold_s = _env_f(env, 'S22_LLAMA_HOLD_S', 120)    # the hold also expires after this long
+        self.paused_total = 0.0        # seconds spent paused so far (request deadlines do not count them)
+        self.epoch = 0                 # number of PAUSEs so far
         self.lock = threading.Lock()
 
     def read(self) -> float | None:
@@ -231,6 +235,16 @@ class ThermalGuard:
     @property
     def paused(self) -> bool:
         return self.paused_pid is not None
+
+    def paused_seconds(self) -> float:
+        extra = self.clock() - self.paused_at if self.paused_pid is not None else 0.0
+        return self.paused_total + extra
+
+    def clear_pause(self) -> None:
+        """End a pause without signalling (caller holds self.lock or the group is gone)."""
+        if self.paused_pid is not None:
+            self.paused_total += max(self.clock() - self.paused_at, 0.0)
+            self.paused_pid = None
 
     def pace_wait(self) -> float:
         """Before forwarding a new generation request: wait (<= pace_max_s) until below pace_c. Returns seconds waited."""
@@ -255,8 +269,8 @@ class ThermalGuard:
         if not (self.enabled and self.hot_hold):
             return False
         t = self.read()
-        if t is not None and t < self.pace_c:
-            self.hot_hold = False
+        if t is None or t < self.pace_c or self.clock() - self.hot_hold_at >= self.hold_s:
+            self.hot_hold = False          # cooled, sensors lost, or the hold simply expired
         return self.hot_hold
 
     def tick(self) -> None:
@@ -264,18 +278,26 @@ class ThermalGuard:
         if not self.enabled:
             return
         t = self.read()
-        if t is None:
-            return
+        stop_t = None
         with self.lock:
             proc = self.od.proc
             pid = proc.pid if proc is not None and proc.poll() is None else None
             now = self.clock()
+            if t is None:
+                if self.paused_pid is not None:        # sensors lost while paused: never stay SIGSTOPped
+                    self.od.signal_group(self.paused_pid, signal.SIGCONT)
+                    self.od.log(event='RESUME', temp=None, pid=self.paused_pid,
+                                paused_s=round(now - self.paused_at, 1), reason='no_sensor')
+                    self.clear_pause()
+                return
             if self.paused_pid is not None and pid != self.paused_pid:
-                self.paused_pid = None                 # the backend is gone (exit, unload): nothing to resume
+                self.od.signal_group(self.paused_pid, signal.SIGCONT)   # stale group: harmless if gone
+                self.clear_pause()
             if self.paused_pid is None:
                 if pid is not None and t >= self.pause_c:
                     if self.od.signal_group(pid, signal.SIGSTOP):
                         self.paused_pid, self.paused_at = pid, now
+                        self.epoch += 1
                         self.od.log(event='PAUSE', temp=t, pid=pid, pause_c=self.pause_c, strikes=self.strikes)
                 elif t < self.pause_c:
                     self.strikes = 0
@@ -286,15 +308,17 @@ class ThermalGuard:
                 self.od.signal_group(self.paused_pid, signal.SIGCONT)
                 self.od.log(event='RESUME', temp=t, pid=self.paused_pid, paused_s=round(waited, 1),
                             reason='cooled' if t < self.resume_c else 'timeout')
-                self.paused_pid = None
+                self.clear_pause()
                 self.strikes = self.strikes + 1 if still_hot else 0
                 if self.strikes >= 2:
                     self.strikes = 0
-                    self.thermal_stop(t)
+                    stop_t = t
+        if stop_t is not None:                         # outside the lock: abort_all may block on a stalled client
+            self.thermal_stop(stop_t)
 
     def thermal_stop(self, t: float) -> None:
         self.od.signal_group(self.od.proc.pid if self.od.proc else 0, signal.SIGCONT)
-        self.hot_hold = True
+        self.hot_hold, self.hot_hold_at = True, self.clock()
         n = self.od.abort_all('thermal')
         self.od.log(event='THERMAL-STOP', temp=t, aborted=n)
         threading.Thread(target=self.od.unload, args=('thermal',), daemon=True).start()
@@ -910,10 +934,20 @@ class OnDemand:
 
     def ensure_backend(self, want_key: str | None = None) -> bool:
         with self.lock:
+            if self.running() and self.guard.paused:
+                # SIGSTOPped by the thermal guard: /health cannot answer. Wait for the resume and relay; do not
+                # run refresh_cache/restore_slot over the slot of a request that is still streaming.
+                end = time.monotonic() + self.guard.pause_max_s + 10
+                while self.running() and self.guard.paused and time.monotonic() < end:
+                    time.sleep(0.2)
+                if self.running():
+                    return True
             if self.running() and self.backend_healthy():
                 return True
             if self.hold.exists():
                 return False
+            if not self.running() and self.guard.refuse():
+                return False                           # thermal hold: no (re)load while hot
             if not self.running():
                 t0 = self.clock()
                 log = open(self.state / 'llama-server.log', 'ab')
@@ -962,7 +996,8 @@ class OnDemand:
                 return
             pid = self.proc.pid
             self.signal_group(pid, signal.SIGCONT)   # never leave (or kill) a stopped group: SIGCONT first
-            self.guard.paused_pid = None
+            with self.guard.lock:
+                self.guard.clear_pause()
             try:
                 self.sig_fn(pid, signal.SIGTERM)     # its own session: exact process group
             except ProcessLookupError:
@@ -1228,15 +1263,23 @@ class OnDemand:
                     conn.sendall(http_response('404 Not Found', b'{"error":"unknown"}'))
                 return
             probe = method == 'GET' and path in CACHED
-            if probe and not (self.running() and self.backend_healthy(0.5)):
+            def cached_probe() -> None:
                 body = self.cache.get(path) or (b'{"status":"ok"}' if path == '/health' else None)
                 if body is None:
                     conn.sendall(http_response('503 Service Unavailable', b'{"error":"not loaded"}'))
                 else:
                     conn.sendall(http_response('200 OK', body))
+            if probe and (self.guard.paused or not (self.running() and self.backend_healthy(0.5))):
+                cached_probe()                  # unloaded, or SIGSTOPped by the thermal guard: never touch the backend
                 return
             if probe:       # loaded: answer from the backend, but a probe is not "use" (keeps idle timer)
-                self.relay(conn, head, count=False)
+                pinfo: dict = {}
+                self.relay(conn, head, count=False, info=pinfo, read_timeout=2.0)
+                if not pinfo.get('sent'):       # a SIGSTOP landed mid-probe: answer from the cache
+                    try:
+                        cached_probe()
+                    except OSError:
+                        pass
                 return
             spec = key = None
             last_role = ''
@@ -1282,7 +1325,13 @@ class OnDemand:
             t_req = self.clock()
             info: dict = {}
             try:
+                if gen and self.guard.refuse():              # a THERMAL-STOP came while this request was pacing
+                    conn.sendall(http_response('503 Service Unavailable', THERMAL_BODY))
+                    return
                 if not self.ensure_backend(key):
+                    if self.guard.hot_hold:
+                        conn.sendall(http_response('503 Service Unavailable', THERMAL_BODY))
+                        return
                     msg = b'{"error":"local model held by s22-guardian (thermal/memory)"}' if self.hold.exists() \
                         else b'{"error":"local model failed to load"}'
                     conn.sendall(http_response('503 Service Unavailable', msg))
@@ -1300,9 +1349,14 @@ class OnDemand:
                 if gen:
                     limits = (self.first_s if STREAM_RE.search(head.partition(b'\r\n\r\n')[2][:65536] + head[-4096:])
                               else 0, self.max_s)
+                epoch0 = self.guard.epoch
                 first = self.relay(conn, head, limits=limits, info=info, rkey=rkey)
                 if info.get('aborted') == 'thermal':
                     self.log(event='request_abort', reason='thermal', after_s=info.get('after_s'), sent=info.get('sent'))
+                elif info.get('aborted') and (self.guard.epoch != epoch0 or self.guard.paused):
+                    # the guard paused the backend during this request: not the request's fault, no retry charge
+                    self.log(event='request_abort', reason=info['aborted'], after_s=info.get('after_s'),
+                             sent=info.get('sent'), paused_during=True)
                 elif info.get('aborted'):
                     self.budget_record(rkey, failed=True)
                     self.log(event='request_abort', reason=info['aborted'], after_s=info.get('after_s'), key=rkey,
@@ -1432,11 +1486,11 @@ class OnDemand:
             return head, None, ''
 
     def relay(self, client: socket.socket, head: bytes, count: bool = True, limits: tuple | None = None,
-              info: dict | None = None, rkey: str | None = None) -> float | None:
+              info: dict | None = None, rkey: str | None = None, read_timeout: float | None = None) -> float | None:
         """Relay one request. limits = (first_output_s or 0, max_wall_s or 0): over a limit the client gets
         a 504 (or, mid-stream, a cut connection) and the backend connection is closed (llama.cpp cancels)."""
         up = socket.create_connection(('127.0.0.1', self.backend_port), timeout=10)
-        up.settimeout(None)
+        up.settimeout(read_timeout)
         client.settimeout(None)
         up.sendall(force_close(head))
         info = {} if info is None else info
@@ -1481,9 +1535,11 @@ class OnDemand:
             self.save_inflight()
             first_s, max_s = limits
 
+            pause0 = self.guard.paused_seconds()
+
             def watchdog():
                 while not done.wait(0.5):
-                    el = self.clock() - t0
+                    el = self.clock() - t0 - (self.guard.paused_seconds() - pause0)   # time paused does not count
                     if max_s and el > max_s:
                         abort('max_wall')
                         return
@@ -1528,7 +1584,7 @@ class OnDemand:
         t.start()
         pump(up, client)
         done.set()
-        t.join(5)
+        t.join(5 if read_timeout is None else 0.2)
         up.close()
         if rid:
             with self.inflight_lock:

@@ -933,6 +933,124 @@ class ThermalGuardTest(unittest.TestCase):
         g = self.make(env={'S22_LLAMA_PAUSE_C': '58', 'S22_LLAMA_RESUME_C': '54'})
         self.assertEqual((g.pause_c, g.resume_c), (58, 54))
 
+    def test_fix1_sensors_lost_while_paused_resumes_at_once(self):
+        g = self.make()
+        self.temp[0] = 72
+        g.tick()
+        self.assertTrue(g.paused)
+        self.temp[0] = None
+        g.tick()
+        self.assertEqual(self.sigs[-1], (4242, signal.SIGCONT))
+        self.assertFalse(g.paused)
+        self.assertEqual(self.events()[-1]['reason'], 'no_sensor')
+
+    def test_fix2_hold_clears_without_sensor_and_expires(self):
+        g = self.make()
+        g.hot_hold, g.hot_hold_at = True, self.now[0]
+        self.temp[0] = 70
+        self.assertTrue(g.refuse())
+        self.now[0] += 121
+        self.assertFalse(g.refuse())                  # expired while still hot
+        g.hot_hold, g.hot_hold_at = True, self.now[0]
+        self.temp[0] = None
+        self.assertFalse(g.refuse())                  # sensors lost
+
+    def test_fix3_no_model_load_while_hold_in_force(self):
+        g = self.make()
+        self.od.proc = None
+        g.hot_hold, g.hot_hold_at = True, self.now[0]
+        self.temp[0] = 70
+        with mock.patch.object(subprocess, 'Popen') as popen:
+            self.assertFalse(self.od.ensure_backend())
+        popen.assert_not_called()
+
+    def test_fix4_health_while_paused_comes_from_cache(self):
+        g = self.make()
+        g.paused_pid = 4242
+        self.od.cache['/health'] = b'{"status":"cached"}'
+        a, b = socket.socketpair()
+        self.addCleanup(lambda: (a.close(), b.close()))
+        a.sendall(b'GET /health HTTP/1.1\r\n\r\n')
+        with mock.patch.object(self.od, 'backend_healthy', side_effect=AssertionError('backend touched')):
+            self.od.handle(b)
+        a.settimeout(2)
+        self.assertIn(b'cached', a.recv(4096))
+
+    def test_fix4_probe_relay_read_timeout_sends_nothing(self):
+        self.make()
+        a, b = socket.socketpair()
+        up1, up2 = socket.socketpair()
+        self.addCleanup(lambda: [x.close() for x in (a, b, up1, up2)])
+        info = {}
+        t0 = time.time()
+        with mock.patch.object(socket, 'create_connection', return_value=up1):
+            self.od.relay(a, b'GET /health HTTP/1.1\r\n\r\n', count=False, info=info, read_timeout=0.3)
+        self.assertLess(time.time() - t0, 5)
+        self.assertFalse(info.get('sent'))
+
+    def test_fix5_paused_time_is_not_counted_against_deadlines(self):
+        g = self.make()
+        self.temp[0] = 72
+        g.tick()
+        self.assertEqual(g.epoch, 1)
+        self.now[0] += 30
+        self.assertEqual(g.paused_seconds(), 30)      # still paused
+        self.temp[0] = 50
+        g.tick()
+        self.now[0] += 5
+        self.assertEqual(g.paused_seconds(), 30)      # resumed: total stays
+        # the relay watchdog subtracts it: max_s 1 s must not fire while "100 s" were paused
+        self.od.clock = time.monotonic
+        a, b = socket.socketpair()
+        up1, up2 = socket.socketpair()
+        self.addCleanup(lambda: [x.close() for x in (a, b, up1, up2)])
+        calls = []
+        g.paused_seconds = lambda: 0.0 if not calls and not calls.append(1) else 100.0
+        with mock.patch.object(self.od, 'save_inflight'), mock.patch.object(socket, 'create_connection', return_value=up1):
+            th = threading.Thread(target=self.od.relay, args=(a, b'POST /v1/chat/completions HTTP/1.1\r\n\r\n'),
+                                  kwargs={'limits': (0, 1.0), 'info': {}}, daemon=True)
+            th.start()
+            time.sleep(2.2)
+            self.assertEqual(len(self.od.inflight), 1)    # not aborted by max_wall
+            self.od.abort_all('test')
+            th.join(5)
+
+    def test_fix6_ensure_backend_waits_for_resume_without_touching_backend(self):
+        g = self.make()
+        g.paused_pid = 4242
+        threading.Timer(0.5, lambda: setattr(g, 'paused_pid', None)).start()
+        with mock.patch.object(self.od, 'backend_healthy', side_effect=AssertionError), \
+                mock.patch.object(self.od, 'refresh_cache', side_effect=AssertionError), \
+                mock.patch.object(self.od, 'restore_slot', side_effect=AssertionError):
+            self.assertTrue(self.od.ensure_backend('k'))
+
+    def test_fix7_stale_pause_gets_sigcont(self):
+        g = self.make()
+        g.paused_pid, g.paused_at = 999, self.now[0]
+        self.temp[0] = 50
+        g.tick()
+        self.assertIn((999, signal.SIGCONT), self.sigs)
+        self.assertFalse(g.paused)
+
+    def test_fix8_abort_all_runs_outside_the_guard_lock(self):
+        g = self.make()
+        seen = []
+        self.od.abort_all = lambda reason: seen.append(g.lock.locked()) or 0
+        with mock.patch.object(self.od, 'unload'):
+            g.thermal_stop(70)
+            g.paused_pid, g.paused_at, g.strikes = 4242, 0.0, 1
+            self.temp[0] = 71
+            self.now[0] += 50
+            g.tick()
+        self.assertEqual(seen, [False, False])
+
+    def test_unload_clears_pause_under_the_lock(self):
+        g = self.make()
+        g.paused_pid = 4242
+        self.od.proc = mock.Mock(pid=4242, **{'poll.return_value': None, 'wait.return_value': 0})
+        self.od.unload('x')
+        self.assertFalse(g.paused)
+
 
 if __name__ == '__main__':
     unittest.main()
