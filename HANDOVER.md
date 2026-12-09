@@ -315,3 +315,22 @@ once and batch deploys (its backoff doubles); never put a service's process name
 - Honest comparison: before the change (CPU llama + Piper 4 threads) first audio was EN 3.7 s / GR 5.6 s with peaks of 86-88 C. So EN first audio is ~0.5 s slower now (Piper at 2 threads is about real-time instead of 0.76), GR ~0.2 s faster, decode ~1.3x faster, peak heat down ~17 C. Production is slower than the side-port test (16-18 tok/s, first audio 3.7 / 4.8 s, peak 62 C): suspects are -np 2 and the cache/slot flags; not investigated.
 - Rollback: restore the three .bak-20261210 files, SIGTERM the wrapper pid once (keepalive respawns it), check /health.
 - Not done: OMP_NUM_THREADS left unset for Piper; cause of the production vs side-port gap; leftover-process doubt on SIGTERM mid-stream (seen once, not during the switch).
+
+## 2026-12-10 ~02:20 EET: gap check after the switch, runbook, STATE NOW for the next session (U-2654d12c)
+- Gap production vs side port (data phone guardtest/results/gap-q1.jsonl): no flag explains it. Warm decode, 6 requests each: side `-np 1` 14.1 tok/s median, `-np 2` 14.6, full production flags 14.8, production itself 13.1 (first request of each config 6-8 tok/s). The earlier 16-18 came from long standalone answers; the 12.9 from turns with Piper running at the same time. About 1 tok/s remains unexplained. The wrapper injects `-np 2` and `--slot-save-path /data/slots` itself (config.json says -np 1).
+- First audio: real s22-say for a 12-word sentence = synthesis ~1.9 s + s22_loudnorm.py 0.2-0.3 s (pure Python, unpinned, lands on cpu7/cpu4). While the LLM generates, synthesis rises to 2.65-2.94 s (cause not found). Cheap option NOT applied: skip loudnorm for the first sentence (about -0.25 s, costs level matching on that chunk).
+- Heat: only one of 12 production turns reached 69 C (long Greek answer, 6 sentences); zone1 69 C happened on the side port too.
+- Runbook added: docs/runbooks/s22-capped-job.md (commit 72687879): heat-capped jobs, LLM bench, side-port wrapper, traps, cleanup. Note: Alpine has no taskset; it exists only in the speech chroot.
+
+### STATE NOW (2026-12-10 02:20 EET)
+- Production on the phone: guarded Vulkan llama (heretic Gemma-4 E2B Q4_0 + MTP draft, 1 thread on cpu4, guard pace 62 / pause 69 / resume 63 C) and Piper 2 threads on cpus 5-6. Wrapper pid was 7108. Rollback: restore the three *.bak-20261210 files (wrapper, s22-say, keepalive config.json), one SIGTERM to the wrapper pid, check `curl 127.0.0.1:8090/health`.
+- Numbers: first audio EN 4.2 s / GR 5.4 s, peak 69 C, decode ~13 tok/s alone-or-overlapped median; before: 3.7 / 5.6 s, 86-88 C, ~10 tok/s. Default OpenUnum path (Luna): 4.7 / 5.0 s.
+- Recommendation given to 138: keep this model + quant + engine (best measured: quality 5/5 EN, 4/5 GR, 2/2 tool calls, 0/3 refusals); local-first with Luna fallback when the guard answers 503 thermal; nothing smaller was both faster and usable in Greek; lower quants are slower on this phone.
+- Open items, owner s-s22linux unless stated:
+  1. U-2654d12c: 138 may ask for a Piper-only rollback (English first audio is 0.5 s slower than before). Trigger: 138 reply.
+  2. Not done from the owner task: base Inkling IQ1_S run (needs a newer llama.cpp build for the Android-compat rootfs, not cheap: skipped), newer llama.cpp, MNN/Strata engines, battery drain over a long window. Trigger: 138 asks.
+  3. Unexplained: ~1 tok/s production gap; Piper 0.9 s slower while the LLM generates; one stray process seen once after SIGTERM mid-stream (capture /proc/PID/cmdline if it recurs).
+  4. Guard gaps: no SSE keepalive during a pause; thermal-stop 503 never seen with the real backend (only in tests).
+  5. Watchdog: no boot launcher (dead after reboot, start line in the runbook); the old SIGSTOP-under-heat case never reproduced.
+  6. Phone leftovers: /srv/s22/models-bench/dl-20261209/ (6 downloaded GGUFs, delete when the model question is closed), guardtest/ files, OpenUnum session e2e-bench-1796851458.
+  7. Ship: commits up to this entry queued with unumship (repo unumS22linux); check `unumship status --json`.
