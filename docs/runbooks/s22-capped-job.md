@@ -18,8 +18,12 @@ Sources: HANDOVER.md (2026-12-02 to 12-10), tools/hardware/rust-trial/watchdog.s
    /srv/s22/state/llama-ondemand/turns.jsonl is not recent. UNVERIFIED: exact turns.jsonl freshness rule; ask the orchestrator if in doubt.
 5. Autosleep inhibit: a file in /run/s22-autosleep/inhibit.d/ stops the phone suspending and dropping ssh. HANDOVER says its content is a TTL in seconds;
    runjob.sh writes a text line instead (see section 7). Name it uniquely, e.g. `echo 7200 > /run/s22-autosleep/inhibit.d/s-s22linux-NAME`. Remove it when done: `rm -f` that exact path.
-6. Watchdog alive: `ssh s22 'kill -0 $(cat /srv/s22/rust-trial/watchdog.pid) && echo alive'`. It has no boot launcher, so it is dead after a reboot.
-   Start (once): `ssh s22 'cd /srv/s22/rust-trial && setsid nohup sh watchdog.sh >/dev/null 2>&1 </dev/null &'`
+6. Watchdog alive: `ssh s22 'kill -0 $(cat /srv/s22/rust-trial/watchdog.pid) && echo alive'`. Since 2026-12-10 it has a boot launcher: `/srv/s22/rust-trial/watchdog-boot.sh` (repo `tools/hardware/rust-trial/watchdog-boot.sh`).
+   OpenRC and `/etc/local.d` are NOT run on this phone (PID 1 is native-guardian), so the launcher is called best-effort from `/usr/local/bin/start-persistent-desktop`
+   (function `start_optional_watchdog`, next to keepalive; backup `.pre-watchdog-20261210`; rollback = rename the launcher). It starts watchdog.sh only if no live
+   watchdog.sh pid is in watchdog.pid, and logs to `logs/boot-launch.log`. The first boot proof is still pending: UNVERIFIED until the next real reboot
+   (tested by hand only: already-running, stopped-then-started, run twice = one watchdog).
+   Start or restart by hand (idempotent): `ssh s22 'sh /srv/s22/rust-trial/watchdog-boot.sh; tail -1 /srv/s22/rust-trial/logs/boot-launch.log'`
 
 ## 3. Generic capped job (runjob.sh + watchdog)
 1. Make the job use few cores: `os.sched_setaffinity` in python plus `nice 19`. The Alpine side has NO `taskset` (checked 2026-12-10); it exists only inside
@@ -28,7 +32,7 @@ Sources: HANDOVER.md (2026-12-02 to 12-10), tools/hardware/rust-trial/watchdog.s
    runjob.sh writes the inhibit file rust-trial, starts CMD in its own session (`setsid`), writes the group id to job.pid, writes the log path to current.log,
    and removes inhibit file and job.pid on exit. The watchdog watches job.pid.
 3. Watchdog limits (milli-C, max over every thermal zone plus battery temp, 1 Hz, each needs 2 consecutive samples):
-   pause (SIGSTOP the group) at >= 40 C, resume (SIGCONT) below 38 C, abort at >= 42 C (CONT, TERM, wait up to 10 s, KILL; the watchdog then exits, restart it).
+   pause (SIGSTOP the group) at >= 40 C, resume (SIGCONT) below 38 C, abort at >= 42 C (CONT, TERM, wait up to 10 s, KILL; the watchdog then exits, restart it with `watchdog-boot.sh`).
    A 2-thread BIG burst ramps 25 -> 63 C in 2 s; a 1 Hz sampler cannot stop that, so the CPU cap in step 1 is the real protection.
 4. Logs (on the phone):
    - /srv/s22/rust-trial/logs/watchdog.log: `<epoch> OK|WARN max=..C@zone state=idle|run paused=0|1 zone=temp...`, plus PAUSE/RESUME/ABORT lines (also copied to the job log).
@@ -82,4 +86,4 @@ Sources: HANDOVER.md (2026-12-02 to 12-10), tools/hardware/rust-trial/watchdog.s
 3. Restore anything you changed (cpu4 scaling_max_freq should read as before; bench.py restores it), remove job.pid, delete big temporary files.
 4. Confirm temperature is back near idle (~30 C) and production health: `curl -s 127.0.0.1:8090/health` on the phone.
 5. HANDOVER entry: date, session, job and limits, peak temp per zone, WARN/PAUSE/ABORT counts, SIG count, result file paths, anything left on the phone,
-   open doubts marked UNVERIFIED, and whether the watchdog is still running (and that it has no boot launcher). Never put hostnames, IPs or tokens in it.
+   open doubts marked UNVERIFIED, and whether the watchdog is still running (boot launcher installed 12-10, boot proof UNVERIFIED until a real reboot). Never put hostnames, IPs or tokens in it.
