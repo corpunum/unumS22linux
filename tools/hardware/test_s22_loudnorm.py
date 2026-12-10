@@ -6,6 +6,7 @@ import math
 import os
 import random
 import re
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -100,6 +101,88 @@ class SayHook(unittest.TestCase):
         s = (HERE / 's22-say.sh').read_text()
         self.assertIn('echo 6)}', s)
         self.assertIn('LVL=6', s)
+
+    def test_s22_say_shell_syntax(self):
+        res = subprocess.run(['sh', '-n', str(HERE / 's22-say.sh')],
+                             capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_skip_first_loudnorm_is_off_by_default_and_opt_in(self):
+        s = (HERE / 's22-say.sh').read_text(encoding='utf-8')
+        m = re.search(
+            r'^(LOUDNORM_PY=.*?\nloudnorm\(\) \{.*?\n\})',
+            s,
+            re.M | re.S,
+        )
+        self.assertIsNotNone(m, 'loudnorm block not found in s22-say.sh')
+        block = m.group(1)
+
+        with tempfile.TemporaryDirectory(prefix='s22-say-ln-') as td:
+            root = Path(td)
+            fake_ln = root / 'fake_loudnorm.py'
+            stamp = root / 'called.txt'
+            wav = root / 'sample.wav'
+            wav.write_bytes(b'RIFF')
+            fake_ln.write_text(
+                '# supports --pad\n'
+                'import pathlib, sys\n'
+                f'pathlib.Path({str(stamp)!r}).write_text(" ".join(sys.argv[1:]), encoding="utf-8")\n',
+                encoding='utf-8',
+            )
+
+            def invoke(extra_env, voice_used='el-antonis-fallback'):
+                stamp.unlink(missing_ok=True)
+                env = {
+                    'PATH': os.environ.get('PATH', os.defpath),
+                    'S22_LOUDNORM_PY': str(fake_ln),
+                }
+                env.update(extra_env)
+                script = f'set -u\nVOICE_USED={voice_used}\n{block}\nloudnorm "$1"\n'
+                res = subprocess.run(
+                    ['sh', '-c', script, 's22-say-test', str(wav)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                return stamp.exists()
+
+            # Off by default: every first-sentence marker still runs loudnorm
+            for env in (
+                {},
+                {'S22_SAY_FIRST': '1'},
+                {'S22_SAY_CHUNK': '1'},
+                {'S22_SAY_OUT': '/tmp/s22-assistant/answer1.wav'},
+                {'S22_LOUDNORM_SKIP_FIRST': '0', 'S22_SAY_FIRST': '1'},
+            ):
+                with self.subTest(case='default-runs', env=env):
+                    self.assertTrue(invoke(env))
+
+            # Opt-in enabled: skips first sentence only
+            for env in (
+                {'S22_LOUDNORM_SKIP_FIRST': '1', 'S22_SAY_FIRST': '1'},
+                {'S22_LOUDNORM_SKIP_FIRST': '1', 'S22_SAY_CHUNK': '1'},
+                {'S22_LOUDNORM_SKIP_FIRST': '1', 'S22_SAY_OUT': '/tmp/s22-assistant/answer1.wav'},
+                {'S22_LOUDNORM_SKIP_FIRST': '1', 'S22_SAY_OUT': 'answer1.wav'},
+            ):
+                with self.subTest(case='opt-in-skips-first', env=env):
+                    self.assertFalse(invoke(env))
+
+            # Opt-in enabled: subsequent sentences and unmarked calls still run loudnorm
+            for env in (
+                {'S22_LOUDNORM_SKIP_FIRST': '1'},
+                {'S22_LOUDNORM_SKIP_FIRST': '1', 'S22_SAY_OUT': '/tmp/s22-assistant/answer2.wav'},
+                {'S22_LOUDNORM_SKIP_FIRST': '1', 'S22_SAY_CHUNK': '2'},
+                {'S22_LOUDNORM_SKIP_FIRST': '1', 'S22_SAY_FIRST': '0',
+                 'S22_SAY_OUT': '/tmp/s22-assistant/answer1.wav'},
+            ):
+                with self.subTest(case='opt-in-normalises-rest', env=env):
+                    self.assertTrue(invoke(env))
+
+            # Existing bypasses remain intact
+            self.assertFalse(invoke({'S22_LOUDNORM': 'off'}))
+            self.assertFalse(invoke({}, voice_used='antonis-rig'))
 
 
 class TrimPad(unittest.TestCase):

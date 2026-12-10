@@ -81,10 +81,19 @@ TTS=/opt/s22-tts
 # (-16 LUFS, peak <= -2 dBFS) so all engines/voices and the pre-rendered filler clips play at the
 # same volume (Supertonic rendered ~-26 LUFS, Piper/Greek ~-21, the earcons ~-14). --wav inputs are
 # played as given (clips are normalised when they are made). S22_LOUDNORM=off disables it.
+# Opt-in latency trim (off by default): S22_LOUDNORM_SKIP_FIRST=1 skips normalisation on the first
+# sentence (S22_SAY_FIRST=1, S22_SAY_CHUNK=1, or render-only S22_SAY_OUT=.../answer1.wav).
 LOUDNORM_PY=${S22_LOUDNORM_PY:-/srv/s22/hardware/bin/s22_loudnorm.py}
 PAD=${S22_SPEECH_PAD:-60,180}
+skip_first_loudnorm() {
+  [ "${S22_LOUDNORM_SKIP_FIRST:-0}" = 1 ] || return 1
+  case "${S22_SAY_FIRST:-}" in 1) return 0;; 0) return 1;; esac
+  case "${S22_SAY_CHUNK:-}" in 1) return 0;; ?*) return 1;; esac
+  case "${S22_SAY_OUT:-}" in answer1.wav|*/answer1.wav) return 0;; esac
+  return 1
+}
 loudnorm() {   # $1 = WAV path on the outer filesystem; never fails. Rig renders arrive normalised already.
-  [ "${S22_LOUDNORM:-on}" = off ] || [ "$VOICE_USED" = antonis-rig ] || [ ! -f "$LOUDNORM_PY" ] || {
+  [ "${S22_LOUDNORM:-on}" = off ] || [ "$VOICE_USED" = antonis-rig ] || skip_first_loudnorm || [ ! -f "$LOUDNORM_PY" ] || {
     # an older s22_loudnorm.py has no --pad: normalise without it rather than not at all
     if [ "$PAD" != off ] && grep -q -e '--pad' "$LOUDNORM_PY" 2>/dev/null; then
       python3 -I -B "$LOUDNORM_PY" --pad "$PAD" "$1"
