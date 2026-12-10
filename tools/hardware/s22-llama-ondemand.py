@@ -695,6 +695,151 @@ def cmdline(pid: int) -> str:
         return ''
 
 
+# -- spoken notice when the guard cuts a streamed chat completion
+CUT_NOTICE_EN = ' ... I have to stop here, the phone is too hot. Ask me again in a minute.'
+CUT_NOTICE_GR = ' ... \u03a0\u03c1\u03ad\u03c0\u03b5\u03b9 \u03bd\u03b1 \u03c3\u03c4\u03b1\u03bc\u03b1\u03c4\u03ae\u03c3\u03c9 \u03b5\u03b4\u03ce, \u03c4\u03bf \u03c4\u03b7\u03bb\u03ad\u03c6\u03c9\u03bd\u03bf \u03b6\u03b5\u03c3\u03c4\u03b1\u03af\u03bd\u03b5\u03c4\u03b1\u03b9. \u03a1\u03ce\u03c4\u03b7\u03c3\u03ad \u03bc\u03b5 \u03be\u03b1\u03bd\u03ac \u03c3\u03b5 \u03ad\u03bd\u03b1 \u03bb\u03b5\u03c0\u03c4\u03cc.'
+GREEK_RE = re.compile('[\u0370-\u03ff\u1f00-\u1fff]')
+
+
+def cut_notice_texts() -> tuple[str, str]:
+    """(english, greek) notice; an empty string disables the notice (then a cut stream just ends, as before)."""
+    return (os.environ.get('S22_LLAMA_CUT_NOTICE_EN', CUT_NOTICE_EN), os.environ.get('S22_LLAMA_CUT_NOTICE_GR', CUT_NOTICE_GR))
+
+
+def request_wants_stream(head: bytes) -> bool:
+    line = head.split(b'\r\n', 1)[0].decode('latin-1', 'replace').split(' ')
+    path = (line + ['', ''])[1].split('?', 1)[0]
+    return line[0] == 'POST' and path in CHAT_PATHS and bool(STREAM_RE.search(head.partition(b'\r\n\r\n')[2]))
+
+
+class SSEReframer:
+    """Forwards a chunked text/event-stream response to the client as whole SSE events, each in a chunk of OUR
+    framing (the backend's own chunk boundaries do not line up with recv() calls or with events). A partial event
+    at the tail is withheld, so at any moment the client has received a valid chunked body that ends on an event
+    boundary: the guard can append a notice, [DONE] and the zero chunk. Anything that is not a chunked 200 event
+    stream (errors, JSON, content-length) is passed through raw. Not thread safe: call under send_lock."""
+
+    def __init__(self) -> None:
+        self.raw = b''
+        self.head = b''
+        self.mode: str | None = None       # None (reading headers) | 'raw' | 'sse'
+        self.header_sent = False
+        self.state, self.remaining = 'size', 0
+        self.dec = b''
+        self.done = False                  # the backend's terminal chunk was seen
+        self.closed = False                # ... and our terminal chunk was written
+        self.text = ''
+        self.meta: dict = {}
+
+    def feed(self, data: bytes) -> bytes:
+        if self.mode == 'raw':
+            return data
+        self.raw += data
+        if self.mode is None:
+            hdr, sep, rest = self.raw.partition(b'\r\n\r\n')
+            if not sep:
+                return b''
+            low = hdr.lower()
+            if b' 200' in hdr.split(b'\r\n', 1)[0] and b'transfer-encoding: chunked' in low and b'text/event-stream' in low:
+                self.mode, self.head, self.raw = 'sse', hdr + sep, rest
+            else:
+                self.mode = 'raw'
+                out, self.raw = self.raw, b''
+                return out
+        return self._decode()
+
+    def _decode(self) -> bytes:
+        if self.closed:
+            return b''
+        while not self.done:
+            if self.state == 'size':
+                i = self.raw.find(b'\r\n')
+                if i < 0:
+                    break
+                try:
+                    n = int(self.raw[:i].split(b';')[0].strip() or b'0', 16)
+                except ValueError:
+                    n = 0
+                self.raw = self.raw[i + 2:]
+                if n == 0:
+                    self.done = True
+                    break
+                self.state, self.remaining = 'data', n
+            elif self.state == 'data':
+                take, self.raw = self.raw[:self.remaining], self.raw[self.remaining:]
+                self.dec += take
+                self.remaining -= len(take)
+                if self.remaining:
+                    break
+                self.state = 'crlf'
+            else:
+                if len(self.raw) < 2:
+                    break
+                self.raw, self.state = self.raw[2:], 'size'
+        cut = len(self.dec) if self.done else (self.dec.rfind(b'\n\n') + 2 if b'\n\n' in self.dec else 0)
+        self.closed = self.done
+        if cut <= 0:
+            return b'' if not self.done else self._wrap(b'') + b'0\r\n\r\n'
+        payload, self.dec = self.dec[:cut], self.dec[cut:]
+        self._observe(payload)
+        out = self._wrap(b'%x\r\n' % len(payload) + payload + b'\r\n')
+        return out + b'0\r\n\r\n' if self.done else out
+
+    def _wrap(self, chunk: bytes) -> bytes:
+        if self.header_sent:
+            return chunk
+        self.header_sent = True
+        return self.head + chunk
+
+    def _observe(self, payload: bytes) -> None:
+        for ev in payload.decode('utf-8', 'replace').split('\n\n'):
+            if not ev.startswith('data:') or ev[5:].strip() == '[DONE]':
+                continue
+            try:
+                j = json.loads(ev[5:])
+            except ValueError:
+                continue
+            if not isinstance(j, dict):
+                continue
+            for k in ('id', 'model', 'created'):
+                if k in j:
+                    self.meta[k] = j[k]
+            for c in j.get('choices') or []:
+                d = (c or {}).get('delta') or {}
+                self.text += str(d.get('content') or '') + str(d.get('reasoning_content') or '')
+
+    def eof_flush(self) -> bytes:
+        """The backend closed without a terminal chunk (crash): hand over the headers if nothing was sent, no more."""
+        return b'' if self.mode != 'sse' or self.header_sent else self._wrap(b'')
+
+    def cut_ending(self, request_body: bytes) -> tuple[bytes, str] | None:
+        """Bytes that end the stream properly after a thermal cut, and the language; None if not applicable."""
+        if self.mode != 'sse' or not self.header_sent or self.done:
+            return None
+        en, gr = cut_notice_texts()
+        if not (en or gr):
+            return None
+        sample = self.text
+        if not sample:
+            try:
+                msgs = [m for m in json.loads(request_body).get('messages', []) if isinstance(m, dict) and m.get('role') == 'user']
+                c = msgs[-1].get('content') if msgs else ''
+                sample = c if isinstance(c, str) else json.dumps(c, ensure_ascii=False)
+            except (ValueError, AttributeError, IndexError):
+                sample = ''
+        lang = 'gr' if GREEK_RE.search(sample) else 'en'
+        text = gr if lang == 'gr' else en
+        if not text:
+            return None
+        base = {'id': self.meta.get('id', 'chatcmpl-s22cut'), 'object': 'chat.completion.chunk',
+                'created': self.meta.get('created', int(time.time())), 'model': self.meta.get('model', 's22-local')}
+        c1 = dict(base, choices=[{'index': 0, 'delta': {'content': text}, 'finish_reason': None}])
+        c2 = dict(base, choices=[{'index': 0, 'delta': {}, 'finish_reason': 'length'}])
+        body = ''.join('data: ' + json.dumps(c, ensure_ascii=False) + '\n\n' for c in (c1, c2)) + 'data: [DONE]\n\n'
+        raw = body.encode()
+        return b'%x\r\n' % len(raw) + raw + b'\r\n0\r\n\r\n', lang
+
+
 THERMAL_BODY = json.dumps({'error': {'type': 'thermal', 'message': 's22-llama-ondemand: phone too hot, local model '
                            'stopped; use the remote model'}}).encode()
 
@@ -1533,6 +1678,7 @@ class OnDemand:
         first: list[float] = []
         content_first: list[float] = []
         send_lock = threading.Lock()
+        rf = SSEReframer() if count and any(cut_notice_texts()) and request_wants_stream(head) else None
         done = threading.Event()
         t0 = self.clock()
 
@@ -1542,7 +1688,16 @@ class OnDemand:
                     return
                 el = self.clock() - t0
                 info.update(aborted=reason, after_s=round(el, 1), sent=bool(info.get('sent')))
-                if not info.get('sent') and reason == 'thermal':
+                ending = rf.cut_ending(head.partition(b'\r\n\r\n')[2]) if (rf and reason == 'thermal' and info.get('sent')) else None
+                if ending:
+                    # a streamed answer was cut for heat: end it as a valid chunked SSE body with a spoken notice
+                    try:
+                        client.sendall(ending[0])
+                        self.log(event='CUT-NOTICE', lang=ending[1], sent_bytes=info.get('sent_bytes', 0),
+                                 streamed_chars=len(rf.text))
+                    except OSError:
+                        pass
+                elif not info.get('sent') and reason == 'thermal':
                     try:
                         client.sendall(http_response('503 Service Unavailable', THERMAL_BODY))
                     except OSError:
@@ -1588,6 +1743,12 @@ class OnDemand:
                 while True:
                     data = src.recv(65536)
                     if not data:
+                        if src is up and rf:
+                            with send_lock:
+                                tail = rf.eof_flush() if not info.get('aborted') else b''
+                                if tail:
+                                    info['sent'] = True
+                                    dst.sendall(tail)
                         break
                     if src is up:
                         info['tail'] = (info.get('tail', b'') + data)[-8192:]     # for backend_timings()
@@ -1598,8 +1759,11 @@ class OnDemand:
                         with send_lock:
                             if info.get('aborted'):
                                 break
-                            info['sent'] = True
-                            dst.sendall(data)
+                            out = rf.feed(data) if rf else data
+                            if out:
+                                info['sent'] = True
+                                info['sent_bytes'] = info.get('sent_bytes', 0) + len(out)
+                                dst.sendall(out)
                     else:
                         dst.sendall(data)
                     if count:

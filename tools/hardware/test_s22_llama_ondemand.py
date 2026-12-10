@@ -1119,5 +1119,177 @@ def _try_post(port):
         pass
 
 
+def decode_chunked(raw: bytes) -> bytes:
+    out, i = b'', 0
+    while True:
+        j = raw.index(b'\r\n', i)
+        n = int(raw[i:j], 16)
+        if n == 0:
+            assert raw[j:] == b'\r\n\r\n', raw[j:]
+            return out
+        out += raw[j + 2:j + 2 + n]
+        assert raw[j + 2 + n:j + 4 + n] == b'\r\n'
+        i = j + 4 + n
+
+
+def sse(text, id_='cmpl-1'):
+    j = {'id': id_, 'model': 'm', 'created': 5, 'choices': [{'index': 0, 'delta': {'content': text}, 'finish_reason': None}]}
+    return ('data: ' + json.dumps(j, ensure_ascii=False) + '\n\n').encode()
+
+
+SSE_HEAD = b'HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n'
+
+
+def chunk(b):
+    return b'%x\r\n' % len(b) + b + b'\r\n'
+
+
+class CutNoticeTest(unittest.TestCase):
+    def reframe(self, *pieces):
+        rf = mod.SSEReframer()
+        return rf, b''.join(rf.feed(p) for p in pieces)
+
+    def events(self, raw):
+        head, _, body = raw.partition(b'\r\n\r\n')
+        return [e for e in decode_chunked(body).decode().split('\n\n') if e]
+
+    def test_language_from_streamed_text_then_from_last_user_message(self):
+        rf, _ = self.reframe(SSE_HEAD + chunk(sse('\u0393\u03b5\u03b9\u03b1')))
+        end, lang = rf.cut_ending(b'{}')
+        self.assertEqual(lang, 'gr')
+        self.assertIn('\u03a0\u03c1\u03ad\u03c0\u03b5\u03b9', end.decode())
+        rf, _ = self.reframe(SSE_HEAD + chunk(sse('Hello')))
+        self.assertEqual(rf.cut_ending(json.dumps({'messages': [{'role': 'user', 'content': '\u03b3\u03b5\u03b9\u03b1'}]}).encode())[1], 'en')
+        rf, _ = self.reframe(SSE_HEAD + chunk(b'data: {"id":"x","choices":[{"delta":{"role":"assistant"}}]}\n\n'))
+        body = json.dumps({'messages': [{'role': 'user', 'content': 'x'}, {'role': 'user', 'content': '\u03b3\u03b5\u03b9\u03b1 \u03c3\u03bf\u03c5'}]}).encode()
+        self.assertEqual(rf.cut_ending(body)[1], 'gr')         # nothing streamed yet: the last user message decides
+
+    def test_partial_event_is_dropped_and_framing_stays_valid(self):
+        full = sse('Hello') + sse(' wor')
+        rf, out = self.reframe(SSE_HEAD + chunk(full[:-7]))      # backend chunk ends mid-event, mid-JSON
+        end, _ = rf.cut_ending(b'{}')
+        evs = self.events(out + end)
+        self.assertEqual(len(evs), 1 + 3)                         # Hello, notice, finish, DONE ((' wor' dropped)
+        self.assertNotIn('wor', ''.join(evs))
+        self.assertEqual(json.loads(evs[1][5:])['choices'][0]['delta']['content'], mod.CUT_NOTICE_EN)
+        fin = json.loads(evs[2][5:])
+        self.assertEqual(fin['choices'][0]['finish_reason'], 'length')
+        self.assertEqual((fin['id'], fin['model'], fin['created']), ('cmpl-1', 'm', 5))
+        self.assertEqual(evs[3], 'data: [DONE]')
+
+    def test_backend_chunks_split_anywhere_still_reframe_cleanly(self):
+        raw = SSE_HEAD + chunk(sse('a')) + chunk(sse('b') + sse('c')) + b'0\r\n\r\n'
+        rf, out = self.reframe(*[raw[i:i + 3] for i in range(0, len(raw), 3)])
+        self.assertEqual([json.loads(e[5:])['choices'][0]['delta']['content'] for e in self.events(out)], ['a', 'b', 'c'])
+        self.assertTrue(rf.done)
+        self.assertIsNone(rf.cut_ending(b'{}'))                   # finished normally: nothing to add
+
+    def test_disabled_by_empty_env_and_non_sse_passthrough(self):
+        rf, _ = self.reframe(SSE_HEAD + chunk(sse('Hello')))
+        with mock.patch.dict(os.environ, {'S22_LLAMA_CUT_NOTICE_EN': '', 'S22_LLAMA_CUT_NOTICE_GR': ''}):
+            self.assertIsNone(rf.cut_ending(b'{}'))
+        with mock.patch.dict(os.environ, {'S22_LLAMA_CUT_NOTICE_EN': 'Stop.'}):
+            rf, out = self.reframe(SSE_HEAD + chunk(sse('Hi')))
+            self.assertIn(b'Stop.', rf.cut_ending(b'{}')[0])
+        rf = mod.SSEReframer()
+        err = b'HTTP/1.1 500 Err\r\nContent-Length: 2\r\n\r\n{}'
+        self.assertEqual(rf.feed(err), err)
+        self.assertIsNone(rf.cut_ending(b'{}'))
+
+    def test_no_bytes_sent_gives_503_thermal(self):
+        tg = ThermalGuardTest('test_env_defaults')
+        tg.make()
+        od = tg.od
+        a, b = socket.socketpair()
+        up1, up2 = socket.socketpair()
+        self.addCleanup(lambda: [x.close() for x in (a, b, up1, up2)])
+        req = b'POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 17\r\n\r\n{"stream": true}'
+        with mock.patch.object(od, 'save_inflight'), mock.patch.object(socket, 'create_connection', return_value=up1):
+            th = threading.Thread(target=od.relay, args=(a, req), kwargs={'limits': (0, 0), 'info': {}}, daemon=True)
+            th.start()
+            for _ in range(100):
+                if od.inflight:
+                    break
+                time.sleep(0.02)
+            up2.sendall(SSE_HEAD)                                 # headers only: no event yet, so nothing is forwarded
+            time.sleep(0.2)
+            od.abort_all('thermal')
+            th.join(5)
+        b.settimeout(2)
+        got = b.recv(4096)
+        self.assertTrue(got.startswith(b'HTTP/1.1 503'), got)
+        self.assertIn(b'"thermal"', got)
+
+    def test_guard_cut_of_a_live_stream_ends_with_notice_and_done(self):
+        """Subprocess: slow SSE backend, hot sensor appears mid-stream, guard pauses twice then thermal-stops."""
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__('shutil').rmtree(d, ignore_errors=True))
+        (d / 'fake.py').write_text(FAKE_SSE)
+        tf = d / 'temp'
+        tf.write_text('40000\n')
+        port, bport = free_port(), free_port()
+        env = dict(os.environ, S22_LLAMA_GUARD='1', S22_LLAMA_TEMP_PATHS=str(tf), S22_LLAMA_PAUSE_MAX_S='1')
+        w = subprocess.Popen([sys.executable, str(HERE / 's22-llama-ondemand.py'), 'serve', '--port', str(port),
+                              '--backend-port', str(bport), '--state', str(d / 'st'),
+                              '--backend-argv', json.dumps([sys.executable, str(d / 'fake.py'), '--port', str(bport)])],
+                             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: (w.poll() is None and w.kill(), w.wait()))
+        for _ in range(100):
+            try:
+                socket.create_connection(('127.0.0.1', port), 0.2).close()
+                break
+            except OSError:
+                time.sleep(0.1)
+        c = http.client.HTTPConnection('127.0.0.1', port, timeout=60)
+        c.request('POST', '/v1/chat/completions', json.dumps({'stream': True, 'messages': [{'role': 'user', 'content': 'hi'}]}),
+                  {'Content-Type': 'application/json'})
+        r = c.getresponse()
+        self.assertEqual(r.status, 200)
+        got = b''
+        while got.count(b'tok') < 3:                  # a few events are through: now it gets hot
+            got += r.read1(4096) if hasattr(r, 'read1') else r.read(1)
+        tf.write_text('80000\n')
+        rest = r.read()                              # http.client validates the chunked framing; IncompleteRead if broken
+        events = [e for e in (got + rest).decode().split('\n\n') if e]
+        self.assertEqual(events[-1], 'data: [DONE]')
+        fin = json.loads(events[-2][5:])
+        self.assertEqual(fin['choices'][0]['finish_reason'], 'length')
+        note = json.loads(events[-3][5:])['choices'][0]['delta']['content']
+        self.assertEqual(note, mod.CUT_NOTICE_EN)
+        self.assertGreaterEqual(sum('tok' in e for e in events[:-3]), 3)
+        self.assertEqual(fin['id'], 'fake-1')
+        self.assertEqual(r.read(), b'')               # clean EOF
+        for _ in range(50):                          # THERMAL-STOP is logged just after the cut
+            txt = (d / 'st' / 'ondemand.jsonl').read_text()
+            if '"THERMAL-STOP"' in txt:
+                break
+            time.sleep(0.1)
+        self.assertIn('"CUT-NOTICE"', txt)
+        self.assertIn('"THERMAL-STOP"', txt)
+
+
+FAKE_SSE = r'''
+import http.server, json, sys, time
+port = int(sys.argv[sys.argv.index('--port') + 1])
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    def log_message(self, *a): pass
+    def do_GET(self):
+        b = b'{"status":"ok"}'
+        self.send_response(200); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        self.send_response(200); self.send_header('Content-Type', 'text/event-stream')
+        self.send_header('Transfer-Encoding', 'chunked'); self.end_headers()
+        try:
+            for i in range(200):
+                ev = ('data: ' + json.dumps({'id': 'fake-1', 'model': 'fake', 'created': 1, 'choices': [{'index': 0, 'delta': {'content': 'tok%d ' % i}, 'finish_reason': None}]}) + '\n\n').encode()
+                self.wfile.write(b'%x\r\n' % len(ev) + ev + b'\r\n'); self.wfile.flush(); time.sleep(0.25)
+        except OSError:
+            pass
+http.server.ThreadingHTTPServer(('127.0.0.1', port), H).serve_forever()
+'''
+
+
 if __name__ == '__main__':
     unittest.main()
