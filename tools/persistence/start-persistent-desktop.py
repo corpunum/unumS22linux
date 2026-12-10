@@ -910,6 +910,22 @@ def start_optional_keepalive() -> subprocess.Popen | None:
         return None
 
 
+def start_optional_watchdog() -> None:
+    """Heat watchdog for capped jobs: best effort, idempotent (launcher checks the live pid).
+
+    Rollback: rename /srv/s22/rust-trial/watchdog-boot.sh.
+    """
+    launcher = MOUNT / 'rust-trial/watchdog-boot.sh'
+    try:
+        if not launcher.is_file():
+            return
+        subprocess.run(['/bin/sh', str(launcher)], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        say('optional heat watchdog launcher ran')
+    except Exception as error:
+        say(f'optional heat watchdog unavailable: {type(error).__name__}')
+
+
 def optional_agent_web(action: str) -> None:
     """The web terminal is optional; Tailscale/rescue remain independent."""
     base = MOUNT / 'agent-web'
@@ -1042,6 +1058,7 @@ def main() -> int:
                 buttons = start_optional_buttons()
                 start_optional_openunum()
                 start_optional_keepalive()
+                start_optional_watchdog()
                 wifi_startup = start_optional_wifi()
                 model_restarts = 0
                 while desktop.poll() is None:
