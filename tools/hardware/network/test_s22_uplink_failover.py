@@ -1556,5 +1556,45 @@ class Unit(unittest.TestCase):  # change 12
         self.assertIn('TimeoutStopSec=150\n', u)
 
 
+class UsbGadgetFailover(Base):
+    def test_usb_dev_validation(self):
+        self.assertIsNone(self.cfg['usb_dev'])
+        self.write_conf(usb_dev='usb0')
+        self.assertEqual(self.m.load_config(self.conf)['usb_dev'], 'usb0')
+        for bad in ('', '-bad', 'eno1', 123, []):
+            self.write_conf(usb_dev=bad)
+            with self.assertRaisesRegex(self.m.ConfigError, 'usb_dev', msg=repr(bad)):
+                self.m.load_config(self.conf)
+
+    def test_prefers_usb_gadget_gateway_and_survives_dead_router_no_gateway(self):
+        self.write_conf(usb_dev='usb0')
+        self.cfg = self.m.load_config(self.conf)
+        self.status = {'on': True, 'rig_configured': True,
+                       'wlan0_ipv4': GW,
+                       'usb_uplink': {'iface': 'ecm0', 'ipv4': '172.16.42.1'}}
+        real_run = self.m.run
+
+        def fake_run(argv, check=True):
+            if argv[:5] == ['ip', '-j', '-4', 'addr', 'show'] and argv[-1] == 'usb0':
+                class R:
+                    returncode, stderr = 0, ''
+                    stdout = json.dumps([{'addr_info': [{'local': '172.16.42.2', 'prefixlen': 24}]}])
+                return R()
+            if argv[:4] == ['ip', '-j', 'neigh', 'show'] and argv[-1] == 'usb0':
+                class R:
+                    returncode, stderr = 0, ''
+                    stdout = json.dumps([{'dst': '172.16.42.1', 'state': ['REACHABLE']}])
+                return R()
+            return real_run(argv, check=check)
+        self.m.run = fake_run
+        self.routes = []  # router dead: no DHCP default gateway on eno1
+        st = self.step(3)
+        self.assertEqual(st['mode'], 'failover')
+        self.assertEqual(st['phone_gw_live'], '172.16.42.1')
+        self.assertEqual(st['phone_dev_live'], 'usb0')
+        self.assertIn('phone_gw_usb', self.names())
+        self.assertTrue(any('via 172.16.42.1 dev usb0 metric 50' in ' '.join(c) for c in self.cmds))
+
+
 if __name__ == '__main__':
     unittest.main()

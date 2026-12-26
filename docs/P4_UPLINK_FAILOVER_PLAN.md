@@ -143,6 +143,11 @@ Not yet proven on the rig: the marked probe under the unit's capabilities, and w
 phone gets through over Tailscale with the WAN cut (needs a direct LAN path). Both need one live test with
 the router's WAN unplugged before the unit is enabled for good.
 
+### USB gadget & external power support (2026-12-26, U-fe741e10)
+
+- `s22-uplink-share.py` now reports `external_power` (`/sys/class/power_supply/usb/online`) and `usb_uplink` (`ncm0`/`ecm0`/`usb0` private IPv4) in `uplink.status`, accepts an optional `rig_usb` address in `uplink-share.json` (same strict `S22SHARE` drop-all-else chain), and lowers the battery floor from 40 % to 15 % while on USB power.
+- `s22-uplink-failover.py` accepts an optional `usb_dev` interface in its config; when configured and reachable via `usb_uplink.ipv4`, it prefers the USB gadget route and can fail over even when the main LAN router has no DHCP gateway (`no_gateway`). Hardware-free unit tests cover both paths (`test_s22_uplink_share.py`, `test_s22_uplink_failover.py`).
+
 ## Asks
 
 1. Go for the phone-side `uplink.share` build (mine, no rig changes)? Recommended: yes, now.

@@ -61,7 +61,7 @@ STATE = Path('/run/unum-uplink-failover.json')
 AUDIT = Path('/var/log/unum-uplink-failover.jsonl')
 LOCK = Path('/run/unum-uplink-failover.lock')
 LOCK_WAIT_S = 120
-DEFAULTS = {'dev': 'eno1', 'targets': ['1.1.1.1', '9.9.9.9'], 'interval_s': 10, 'down_after': 3,
+DEFAULTS = {'dev': 'eno1', 'usb_dev': None, 'targets': ['1.1.1.1', '9.9.9.9'], 'interval_s': 10, 'down_after': 3,
             'up_after': 6, 'min_failover_s': 300, 'metric': 50, 'failover_dns': ['1.0.0.1', '149.112.112.112'],
             'keepalive_s': 300, 'verify_targets': ['1.1.1.1', '1.0.0.1'], 'verify_tries': 3, 'verify_hold': 3,
             'verify_gap_s': 8, 'path_check_s': 10, 'path_fail_limit': 3}
@@ -217,6 +217,9 @@ def load_config(path: Path) -> dict:
             raise ConfigError(f'{k} must be a non-negative integer')
     if not isinstance(cfg['dev'], str) or not cfg['dev'] or cfg['dev'].startswith('-'):
         raise ConfigError('dev must be an interface name')
+    if cfg['usb_dev'] is not None:
+        if not isinstance(cfg['usb_dev'], str) or not cfg['usb_dev'] or cfg['usb_dev'].startswith('-') or cfg['usb_dev'] == cfg['dev']:
+            raise ConfigError('usb_dev must be a distinct interface name')
     for k in ('targets', 'failover_dns', 'verify_targets'):
         v = cfg[k]
         try:
@@ -243,8 +246,14 @@ def _json_cmd(argv: list[str]) -> list:
     return v if isinstance(v, list) else []
 
 
-def validate_phone_ip(cfg: dict, raw) -> tuple[str | None, str]:
+def phone_dev(cfg: dict) -> str:
+    """The interface currently used to reach the phone (usb_dev when USB gadget is active, else dev)."""
+    return cfg.get('phone_dev') or cfg['dev']
+
+
+def validate_phone_ip(cfg: dict, raw, dev: str | None = None) -> tuple[str | None, str]:
     """(address, '') when raw is a private IPv4 on dev's subnet, not the rig's own and REACHABLE; else (None, why)."""
+    target_dev = dev or cfg['dev']
     try:
         ip = ipaddress.ip_address(str(raw))
     except ValueError:
@@ -252,7 +261,7 @@ def validate_phone_ip(cfg: dict, raw) -> tuple[str | None, str]:
     if ip.version != 4 or not ip.is_private:
         return None, 'not_private_ipv4'
     nets, own = [], set()
-    for iface in _json_cmd(['ip', '-j', '-4', 'addr', 'show', 'dev', cfg['dev']]):
+    for iface in _json_cmd(['ip', '-j', '-4', 'addr', 'show', 'dev', target_dev]):
         for a in iface.get('addr_info') or []:
             try:
                 nets.append(ipaddress.ip_interface(f"{a['local']}/{a['prefixlen']}").network)
@@ -266,35 +275,45 @@ def validate_phone_ip(cfg: dict, raw) -> tuple[str | None, str]:
 
     def reachable() -> bool:
         return any(isinstance(n, dict) and 'REACHABLE' in (n.get('state') or [])
-                   for n in _json_cmd(['ip', '-j', 'neigh', 'show', str(ip), 'dev', cfg['dev']]))
+                   for n in _json_cmd(['ip', '-j', 'neigh', 'show', str(ip), 'dev', target_dev]))
     if reachable():
         return str(ip), ''
-    run_ok(['ping', '-c1', '-W1', '-I', cfg['dev'], str(ip)])   # make the kernel (re)resolve the neighbour
+    run_ok(['ping', '-c1', '-W1', '-I', target_dev, str(ip)])   # make the kernel (re)resolve the neighbour
     return (str(ip), '') if reachable() else (None, 'neighbour_not_reachable')
 
 
 def resolve_phone_gw(cfg: dict) -> str:
-    """Set cfg['phone_gw'] to the phone's current wlan0 address; fall back to the configured one. Returns it."""
+    """Set cfg['phone_gw'] and cfg['phone_dev'] (preferring usb_dev when configured and reachable); fall back to configured phone_gw."""
     fallback = cfg.setdefault('phone_gw_cfg', cfg['phone_gw'])
     ps = phone_status(cfg)
-    got, why = None, 'phone_unreachable'
+    got, why, via_dev = None, 'phone_unreachable', cfg['dev']
     if ps is not None:
-        got, why = (validate_phone_ip(cfg, ps['wlan0_ipv4']) if ps.get('wlan0_ipv4')
-                    else (None, 'no_wlan0_ipv4'))
+        usb_info = ps.get('usb_uplink') if isinstance(ps.get('usb_uplink'), dict) else None
+        if cfg.get('usb_dev') and usb_info and usb_info.get('ipv4'):
+            got, why = validate_phone_ip(cfg, usb_info['ipv4'], dev=cfg['usb_dev'])
+            if got is not None:
+                via_dev = cfg['usb_dev']
+        if got is None:
+            got, why = (validate_phone_ip(cfg, ps['wlan0_ipv4']) if ps.get('wlan0_ipv4')
+                        else (None, 'no_wlan0_ipv4'))
+            via_dev = cfg['dev']
     gw = got or fallback
-    note = (gw, why)
+    note = (gw, via_dev, why)
     if cfg.get('_gw_noted') != note:   # log on change only, not at every probe
         cfg['_gw_noted'] = note
         if got is None:
             audit('phone_gw_fallback', reason=why, using=gw)
+        elif via_dev != cfg['dev']:
+            audit('phone_gw_usb', dev=via_dev, resolved=got)
         elif got != fallback:
             audit('phone_gw_changed', configured=fallback, resolved=got)
     cfg['phone_gw'] = gw
+    cfg['phone_dev'] = via_dev
     return gw
 
 
 def adopt_live_gw(cfg: dict, st: dict) -> None:
-    """After a restart the installed phone route is at the address the state remembers, not the configured one."""
+    """After a restart the installed phone route is at the address/interface the state remembers."""
     try:
         ip = ipaddress.ip_address(str(st.get('phone_gw_live')))
     except ValueError:
@@ -302,6 +321,9 @@ def adopt_live_gw(cfg: dict, st: dict) -> None:
     if ip.version == 4 and ip.is_private:
         cfg.setdefault('phone_gw_cfg', cfg['phone_gw'])
         cfg['phone_gw'] = str(ip)
+        live_dev = st.get('phone_dev_live')
+        if isinstance(live_dev, str) and live_dev and not live_dev.startswith('-'):
+            cfg['phone_dev'] = live_dev
 
 
 def main_gateway(cfg: dict) -> str | None:
@@ -321,8 +343,8 @@ def ensure_probe_path(cfg: dict, gw: str) -> None:
     _ensure_path(cfg, gw, MARK, TABLE, RULE_PRIO)
 
 
-def _ensure_path(cfg: dict, gw: str, mark: int, table: int, prio: int) -> None:
-    run(['ip', 'route', 'replace', 'default', 'via', gw, 'dev', cfg['dev'], 'table', str(table)])
+def _ensure_path(cfg: dict, gw: str, mark: int, table: int, prio: int, dev: str | None = None) -> None:
+    run(['ip', 'route', 'replace', 'default', 'via', gw, 'dev', dev or cfg['dev'], 'table', str(table)])
     r = run(['ip', '-j', 'rule', 'show', 'priority', str(prio)], check=False)
     try:
         have = json.loads(r.stdout or '[]')
@@ -344,7 +366,7 @@ def cleanup_probe_path() -> None:
 def ensure_via_path(cfg: dict, mark: int = VIA_MARK, table: int = VIA_TABLE, prio: int = VIA_RULE_PRIO) -> None:
     """The table holds only the phone gateway; packets with the mark use it, so a probe rides the phone.
     Defaults are the daemon's 0x179/179/1179; the selftest passes its own ST_* so the two never collide."""
-    _ensure_path(cfg, cfg['phone_gw'], mark, table, prio)
+    _ensure_path(cfg, cfg['phone_gw'], mark, table, prio, dev=phone_dev(cfg))
 
 
 def cleanup_via_path(mark: int = VIA_MARK, table: int = VIA_TABLE, prio: int = VIA_RULE_PRIO) -> None:
@@ -419,10 +441,11 @@ def trace_probe(dev: str, target: str, mark: int) -> dict | None:
                 sock.close()
 
 
-def first_trace(cfg: dict, mark: int) -> dict | None:
+def first_trace(cfg: dict, mark: int, dev: str | None = None) -> dict | None:
     """The trace of the first verify_target that answers over the given mark."""
+    target_dev = dev or cfg['dev']
     for t in cfg['verify_targets']:
-        r = trace_probe(cfg['dev'], t, mark)
+        r = trace_probe(target_dev, t, mark)
         if r is not None:
             return r
     return None
@@ -430,7 +453,7 @@ def first_trace(cfg: dict, mark: int) -> dict | None:
 
 def probe_via_phone(cfg: dict, st: dict) -> bool:
     """True only if a trace answers through the phone path AND does not show the main line's own address."""
-    r = first_trace(cfg, VIA_MARK)
+    r = first_trace(cfg, VIA_MARK, dev=phone_dev(cfg))
     if r is None:
         return False
     if st.get('main_ip') and r['ip'] == st['main_ip']:
@@ -488,7 +511,7 @@ def phone_status(cfg: dict) -> dict | None:
 
 
 def route_argv(cfg: dict, verb: str) -> list[str]:
-    return ['ip', 'route', verb, 'default', 'via', cfg['phone_gw'], 'dev', cfg['dev'], 'metric', str(cfg['metric'])]
+    return ['ip', 'route', verb, 'default', 'via', cfg['phone_gw'], 'dev', phone_dev(cfg), 'metric', str(cfg['metric'])]
 
 
 def read_dns(cfg: dict) -> list[str]:
@@ -564,6 +587,7 @@ def leave_failover(cfg: dict, st: dict, reason: str) -> None:
     nm_recheck()
     ok, why = share(cfg, False)
     st.pop('phone_gw_live', None)
+    st.pop('phone_dev_live', None)
     st.update(mode='normal', sharing=False, fails=0, oks=0, last_try=t,
               normal_since=t, status_fails=0, path_fails=0)
     audit('failover_off', reason=reason, ok=ok, detail=why)
@@ -603,7 +627,7 @@ def verify_phone_path(cfg: dict, st: dict) -> tuple[int, str]:
 def enter_failover(cfg: dict, st: dict, t: float) -> None:
     st['last_try'] = t
     resolve_phone_gw(cfg)
-    if not run_ok(['ip', '-j', 'route', 'get', cfg['phone_gw'], 'oif', cfg['dev']]):
+    if not run_ok(['ip', '-j', 'route', 'get', cfg['phone_gw'], 'oif', phone_dev(cfg)]):
         audit('failover_refused', reason='no_path')
         return
     st['verifying'] = True
@@ -656,6 +680,7 @@ def _enter_failover(cfg: dict, st: dict, t: float) -> None:
             st['gap'] = min(st['gap'] * 2, GAP_MAX)
         t2 = now()   # the verification took a while: the first status/path checks are due from here
         st['phone_gw_live'] = cfg['phone_gw']
+        st['phone_dev_live'] = phone_dev(cfg)
         st.update(mode='failover', sharing=True, oks=0, failover_since=t, last_failover=t, status_at=t2,
                   status_fails=0, path_at=t2, path_fails=0)
         write_json(STATE, st)  # state first: the route exists now, a crash must not orphan it
@@ -708,11 +733,12 @@ def once(cfg: dict) -> dict:
                 return st
         if t - st['path_at'] >= cfg['path_check_s']:
             st['path_at'] = t
-            old_gw = cfg['phone_gw']
-            if resolve_phone_gw(cfg) != old_gw:   # the phone's DHCP address moved: follow it
-                run_ok(['ip', 'route', 'del', 'default', 'via', old_gw, 'dev', cfg['dev'], 'metric', str(cfg['metric'])])
+            old_gw, old_dev = cfg['phone_gw'], phone_dev(cfg)
+            if (resolve_phone_gw(cfg), phone_dev(cfg)) != (old_gw, old_dev):   # the phone's address or interface moved: follow it
+                run_ok(['ip', 'route', 'del', 'default', 'via', old_gw, 'dev', old_dev, 'metric', str(cfg['metric'])])
                 run_ok(route_argv(cfg, 'replace'))
                 st['phone_gw_live'] = cfg['phone_gw']
+                st['phone_dev_live'] = phone_dev(cfg)
             try:
                 ensure_via_path(cfg)
             except (RuntimeError, OSError, subprocess.SubprocessError):
@@ -732,9 +758,9 @@ def once(cfg: dict) -> dict:
             st['gap'] = RETRY_S
         keepalive(cfg, st, t)
     gw = main_gateway(cfg)
-    if gw is None:  # no DHCP gateway on dev is unknown, not down
+    if gw is None:  # no DHCP gateway on dev is unknown (unless usb_dev is configured to survive a dead router)
         st['note'] = 'no_gateway'
-        if st['mode'] == 'normal':
+        if st['mode'] == 'normal' and not cfg.get('usb_dev'):
             st.update(fails=0, oks=0)
             write_json(STATE, st)
             return st
@@ -779,7 +805,7 @@ def selftest(cfg: dict, seconds: int) -> tuple[dict, int]:
             for i in range(seconds // 5 + 1):
                 if i:
                     pause(5)
-                r = first_trace(cfg, ST_MARK)
+                r = first_trace(cfg, ST_MARK, dev=phone_dev(cfg))
                 differs = None if r is None or main_ip is None else r['ip'] != main_ip
                 samples.append({'t': round(now() - start, 1), 'ok': r is not None and differs is not False,
                                 'ip_differs': differs})

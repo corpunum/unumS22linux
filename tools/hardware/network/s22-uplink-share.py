@@ -37,11 +37,14 @@ SMS_PAUSED = Path(os.environ.get('S22_SMS_PAUSED', '/srv/s22/state/phoned/sms_pa
 SWITCHES = Path(os.environ.get('S22_DEVICE_SWITCHES', '/srv/s22/state/device-switches.json'))
 NP_STATUS = Path(os.environ.get('S22_NETPOLICY_STATUS', '/run/s22-netpolicy/status.json'))
 BATTERY = Path(os.environ.get('S22_BATTERY', '/sys/class/power_supply/battery/capacity'))
+POWER_ONLINE = Path(os.environ.get('S22_USB_ONLINE', '/sys/class/power_supply/usb/online'))
 NET = Path(os.environ.get('S22_SYS_NET', '/sys/class/net'))
 FORWARD = Path(os.environ.get('S22_IP_FORWARD', '/proc/sys/net/ipv4/ip_forward'))
 IPT = ['chroot', '/mnt/omarchy-trial', 'iptables-legacy']
 DEV, TABLE, PRIO = 'rmnet0', '177', '1177'
-MIN_BATTERY = 40                  # stop at <= 40 %
+USB_IFACES = ('ncm0', 'ecm0', 'usb0')
+MIN_BATTERY = 40                  # stop at <= 40 % on battery
+MIN_BATTERY_USB = 15              # safety floor even while on external USB power
 CAP_BYTES = 10 * 1000 ** 3        # 10 GB a day (owner 2026-11-12: unlimited data bundle until 2026-12-12)
 MAX_S = 6 * 3600                  # off after 6 h
 UP_WAIT_S = 60
@@ -157,15 +160,30 @@ def audit(event: str, **kw) -> None:
         f.write(json.dumps({'ts': round(now()), 'event': event, **kw}) + '\n')
 
 
-def rig() -> str:
-    ip = str(read_json(CONF).get('rig') or '')
+def _validate_private_ipv4(raw, label: str) -> str:
+    ip = str(raw or '')
     try:
         a = ipaddress.ip_address(ip)
     except ValueError:
-        raise RuntimeError(f'no valid rig address in {CONF}') from None
+        raise RuntimeError(f'no valid {label} address in {CONF}') from None
     if a.version != 4 or not a.is_private:
-        raise RuntimeError('the rig address must be a private IPv4 LAN address')
-    return ip
+        raise RuntimeError(f'the {label} address must be a private IPv4 LAN address')
+    return str(a)
+
+
+def rig() -> str:
+    return _validate_private_ipv4(read_json(CONF).get('rig'), 'rig')
+
+
+def rig_addrs() -> list[str]:
+    """Allowed rig source IPv4 addresses: always the configured LAN `rig`, plus optional `rig_usb` for USB NCM/ECM."""
+    conf = read_json(CONF)
+    addrs = [_validate_private_ipv4(conf.get('rig'), 'rig')]
+    if conf.get('rig_usb') is not None:
+        usb_ip = _validate_private_ipv4(conf.get('rig_usb'), 'rig_usb')
+        if usb_ip not in addrs:
+            addrs.append(usb_ip)
+    return addrs
 
 
 def battery() -> int:
@@ -173,6 +191,23 @@ def battery() -> int:
         return int(BATTERY.read_text().strip())
     except (OSError, ValueError):
         return -1
+
+
+def external_power() -> bool:
+    """True when the phone reports external USB power online (sysfs usb/online == '1')."""
+    try:
+        return POWER_ONLINE.read_text().strip() == '1'
+    except OSError:
+        return False
+
+
+def battery_ok(b: int | None = None, on_usb: bool | None = None) -> tuple[bool, str]:
+    level = battery() if b is None else b
+    usb = external_power() if on_usb is None else on_usb
+    floor = MIN_BATTERY_USB if usb else MIN_BATTERY
+    if 0 <= level <= floor:
+        return False, f'battery {level} %'
+    return True, ''
 
 
 def counters() -> int:
@@ -204,13 +239,16 @@ def account(state: dict) -> None:
     write_json(USAGE, {'date': today(), 'bytes': used_today(state)})
 
 
-def forwarding_rules(r: str) -> list[list[str]]:
-    return [
-        ['-t', 'filter', '-A', 'S22SHARE', '-s', r, '-o', 'rmnet+', '-j', 'ACCEPT'],
-        ['-t', 'filter', '-A', 'S22SHARE', '-d', r, '-i', 'rmnet+', '-m', 'state', '--state', 'ESTABLISHED,RELATED', '-j', 'ACCEPT'],
-        ['-t', 'filter', '-A', 'S22SHARE', '-j', 'DROP'],      # nothing else is forwarded, whatever the interface
-        ['-t', 'nat', '-A', 'S22SHARE_NAT', '-s', r, '-o', 'rmnet+', '-j', 'MASQUERADE'],
-    ]
+def forwarding_rules(r: str | list[str]) -> list[list[str]]:
+    addrs = [r] if isinstance(r, str) else list(r)
+    rules: list[list[str]] = []
+    for addr in addrs:
+        rules.append(['-t', 'filter', '-A', 'S22SHARE', '-s', addr, '-o', 'rmnet+', '-j', 'ACCEPT'])
+        rules.append(['-t', 'filter', '-A', 'S22SHARE', '-d', addr, '-i', 'rmnet+', '-m', 'state', '--state', 'ESTABLISHED,RELATED', '-j', 'ACCEPT'])
+    rules.append(['-t', 'filter', '-A', 'S22SHARE', '-j', 'DROP'])      # nothing else is forwarded, whatever the interface
+    for addr in addrs:
+        rules.append(['-t', 'nat', '-A', 'S22SHARE_NAT', '-s', addr, '-o', 'rmnet+', '-j', 'MASQUERADE'])
+    return rules
 
 
 def teardown() -> list[str]:
@@ -221,13 +259,22 @@ def teardown() -> list[str]:
                  ['-t', 'filter', '-X', 'S22SHARE'], ['-t', 'nat', '-D', 'POSTROUTING', '-j', 'S22SHARE_NAT'],
                  ['-t', 'nat', '-F', 'S22SHARE_NAT'], ['-t', 'nat', '-X', 'S22SHARE_NAT']):
         run(IPT + argv, check=False)
-    run(['ip', 'rule', 'del', 'priority', PRIO], check=False)
+    for _ in range(len(rig_addrs_safe())):
+        if run(['ip', 'rule', 'del', 'priority', PRIO], check=False).returncode != 0:
+            break
     run(['ip', 'route', 'flush', 'table', TABLE], check=False)
     if FORWARD.exists() and FORWARD.read_text().strip() != '0':
         left.append('ip_forward')
     if run(IPT + ['-t', 'filter', '-S', 'S22SHARE'], check=False).returncode == 0:
         left.append('S22SHARE chain')
     return left
+
+
+def rig_addrs_safe() -> list[str]:
+    try:
+        return rig_addrs()
+    except RuntimeError:
+        return ['']
 
 
 def restore_mode(state: dict) -> None:
@@ -267,10 +314,13 @@ def on() -> dict:
     st = read_json(STATE)
     if st.get('on'):
         return status()
-    r = rig()
+    addrs = rig_addrs()
     b = battery()
-    if 0 <= b <= MIN_BATTERY:
-        raise RuntimeError(f'battery {b} % (sharing needs more than {MIN_BATTERY} %)')
+    usb = external_power()
+    ok_bat, why_bat = battery_ok(b, usb)
+    if not ok_bat:
+        floor = MIN_BATTERY_USB if usb else MIN_BATTERY
+        raise RuntimeError(f'{why_bat} (sharing needs more than {floor} %)')
     if used_today() >= CAP_BYTES:
         raise RuntimeError(f'the {CAP_BYTES // 1000 ** 3} GB daily cap is used up')
     conf = read_json(NETPOLICY)
@@ -291,10 +341,11 @@ def on() -> dict:
                 raise RuntimeError(f'mobile data carries no traffic ({why}); check the SIM data allowance')
         teardown()                            # a clean slate, also after a crash
         run(['ip', 'route', 'replace', 'default', 'dev', DEV, 'table', TABLE])
-        run(['ip', 'rule', 'add', 'from', r, 'lookup', TABLE, 'priority', PRIO])
+        for addr in addrs:
+            run(['ip', 'rule', 'add', 'from', addr, 'lookup', TABLE, 'priority', PRIO])
         run(IPT + ['-t', 'filter', '-N', 'S22SHARE'])
         run(IPT + ['-t', 'nat', '-N', 'S22SHARE_NAT'])
-        for argv in forwarding_rules(r):
+        for argv in forwarding_rules(addrs):
             run(IPT + argv)
         run(IPT + ['-t', 'filter', '-I', 'FORWARD', '1', '-j', 'S22SHARE'])
         run(IPT + ['-t', 'nat', '-I', 'POSTROUTING', '1', '-j', 'S22SHARE_NAT'])
@@ -304,7 +355,8 @@ def on() -> dict:
     except Exception as e:
         off(reason=f'enable failed: {e}'[:200])
         raise
-    audit('enable', battery=b, bytes_today=used_today(st), **({'datacheck': 'skipped'} if skipped else {}))
+    audit('enable', battery=b, external_power=usb, bytes_today=used_today(st),
+          **({'datacheck': 'skipped'} if skipped else {}))
     spawn_watchdog()
     return status()
 
@@ -322,9 +374,9 @@ def check_guards(st: dict) -> str | None:
         return None
     if now() - float(st.get('since', now())) >= MAX_S:
         return 'six hours'
-    b = battery()
-    if 0 <= b <= MIN_BATTERY:
-        return f'battery {b} %'
+    ok_bat, why_bat = battery_ok()
+    if not ok_bat:
+        return why_bat
     if used_today(st) >= CAP_BYTES:
         return 'daily cap'
     return None
@@ -375,10 +427,9 @@ def rig_switched_off() -> list[str]:
     return sorted(k for k, v in read_json(SWITCHES).items() if v is False)
 
 
-def wlan0_ipv4() -> str | None:
-    """The phone's current wlan0 LAN IPv4 (what the rig routes the failover through), or None. Read-only."""
+def _iface_ipv4(dev: str) -> str | None:
     try:
-        r = run(['ip', '-j', '-4', 'addr', 'show', 'dev', 'wlan0'], check=False)
+        r = run(['ip', '-j', '-4', 'addr', 'show', 'dev', dev], check=False)
         for iface in json.loads(r.stdout or '[]'):
             for a in iface.get('addr_info') or []:
                 ip = ipaddress.ip_address(str(a.get('local')))
@@ -389,17 +440,32 @@ def wlan0_ipv4() -> str | None:
     return None
 
 
+def wlan0_ipv4() -> str | None:
+    """The phone's current wlan0 LAN IPv4 (what the rig routes the failover through), or None. Read-only."""
+    return _iface_ipv4('wlan0')
+
+
+def usb_ipv4() -> dict | None:
+    """The phone's active USB gadget (NCM/ECM) private IPv4, or None. Read-only."""
+    for dev in USB_IFACES:
+        ip = _iface_ipv4(dev)
+        if ip:
+            return {'iface': dev, 'ipv4': ip}
+    return None
+
+
 def status() -> dict:
     st = read_json(STATE)
     try:
-        rig_ok = bool(rig())
+        rig_ok = bool(rig_addrs())
     except RuntimeError:
         rig_ok = False
     fwd = FORWARD.read_text().strip() == '1' if FORWARD.exists() else None
     return {'ok': True, 'on': bool(st.get('on')), 'since': st.get('since'), 'forwarding': fwd,
-            'rig_configured': rig_ok, 'wlan0_ipv4': wlan0_ipv4(), 'battery': battery(), 'bytes_today': used_today(st),
+            'rig_configured': rig_ok, 'wlan0_ipv4': wlan0_ipv4(), 'usb_uplink': usb_ipv4(),
+            'battery': battery(), 'external_power': external_power(), 'bytes_today': used_today(st),
             'data_fails': int(st.get('data_fails', 0)), 'data_checked': st.get('data_checked'), 'sms': sms_state(), 'rig_switched_off': rig_switched_off(),
-            'cap_bytes': CAP_BYTES, 'max_s': MAX_S, 'min_battery': MIN_BATTERY}
+            'cap_bytes': CAP_BYTES, 'max_s': MAX_S, 'min_battery': MIN_BATTERY, 'min_battery_usb': MIN_BATTERY_USB}
 
 
 def main(argv: list[str]) -> int:

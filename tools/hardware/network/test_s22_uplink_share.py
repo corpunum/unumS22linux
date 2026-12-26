@@ -249,6 +249,42 @@ class SmsStateTest(Base):
     def test_daily_cap_is_ten_gb(self):
         self.assertEqual(self.m.CAP_BYTES, 10 * 1000 ** 3)
 
+    def test_status_reports_usb_uplink_and_external_power(self):
+        self.m.POWER_ONLINE = Path(self.tmp.name) / 'usb_online'
+        self.assertFalse(self.m.status()['external_power'])
+        self.assertIsNone(self.m.status()['usb_uplink'])
+        self.m.POWER_ONLINE.write_text('1\n')
+        real = self.m.run
+
+        def fake_run(argv, check=True):
+            class R:
+                returncode, stderr = 0, ''
+                stdout = (json.dumps([{'addr_info': [{'local': '172.16.42.1', 'prefixlen': 24}]}])
+                          if argv[-1] == 'ecm0' else '[]')
+            return R()
+        self.m.run = fake_run
+        try:
+            st = self.m.status()
+            self.assertTrue(st['external_power'])
+            self.assertEqual(st['usb_uplink'], {'iface': 'ecm0', 'ipv4': '172.16.42.1'})
+        finally:
+            self.m.run = real
+
+    def test_external_power_allows_below_40_down_to_usb_floor_and_rig_usb_rules(self):
+        self.m.POWER_ONLINE = Path(self.tmp.name) / 'usb_online'
+        self.m.POWER_ONLINE.write_text('1\n')
+        self.m.CONF.write_text(json.dumps({'rig': self.RIG, 'rig_usb': '172.16.42.2'}))
+        self.m.BATTERY.write_text('35\n')
+        r = self.m.on()
+        self.assertTrue(r['on'] and r['external_power'])
+        flat = [' '.join(c) for c in self.cmds]
+        self.assertIn(f'ip rule add from {self.RIG} lookup 177 priority 1177', flat)
+        self.assertIn('ip rule add from 172.16.42.2 lookup 177 priority 1177', flat)
+        self.assertTrue(any('-s 172.16.42.2 -o rmnet+ -j MASQUERADE' in c for c in flat))
+        self.m.BATTERY.write_text('15\n')
+        out = self.m.watch(once=True)
+        self.assertEqual((out['on'], out['reason']), (False, 'battery 15 %'))
+
 
 class GuardTest(Base):
     def test_battery_at_40_refuses_and_stops(self):
