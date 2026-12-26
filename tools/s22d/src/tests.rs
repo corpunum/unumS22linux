@@ -1937,6 +1937,51 @@ mod remote_tests {
         );
     }
 
+    #[tokio::test]
+    async fn remote_speak_and_task_submit_obey_switches() {
+        let h = H::new();
+        let _seen = crate::real::touch::fake::serve(
+            &h.app.cfg.touch_sock,
+            |_| json!({"ok": true, "played": true, "engine": "antonis", "ms": 320}),
+        );
+        let (s, v) = call(
+            &h,
+            "100.64.0.1:1",
+            Some(TOKEN),
+            "POST",
+            "/v1/device/speak",
+            Some(json!({"text": "hello remote", "level": 3})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["state"]["spoken"], true);
+        assert_eq!(v["state"]["played"], true);
+        assert_eq!(v["state"]["level"], 3);
+
+        h.tmp
+            .write("caps.json", r#"{"speak": false, "task.submit": false}"#);
+        let (s, v) = call(
+            &h,
+            "100.64.0.1:1",
+            Some(TOKEN),
+            "POST",
+            "/v1/device/speak",
+            Some(json!({"text": "blocked"})),
+        )
+        .await;
+        assert_eq!((s, code(&v)), (StatusCode::FORBIDDEN, "capability_off"));
+        let (s, v) = call(
+            &h,
+            "100.64.0.1:1",
+            Some(TOKEN),
+            "POST",
+            "/v1/device/task.submit",
+            Some(json!({"text": "blocked task"})),
+        )
+        .await;
+        assert_eq!((s, code(&v)), (StatusCode::FORBIDDEN, "capability_off"));
+    }
+
     #[test]
     fn config_rejects_non_tailnet_binds_and_bad_hashes() {
         let good = remote::sha256_hex(b"x");
@@ -2114,11 +2159,130 @@ mod p2_tests {
             .send("GET", "/v1/device/task.get?session=device:task:123", None)
             .await;
         assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["state"]["done"], true);
         assert_eq!(v["state"]["reply"], "the answer");
         assert!(rx
             .recv_timeout(Duration::from_secs(2))
             .unwrap()
             .starts_with("GET /api/sessions/device:task:123 "));
+    }
+
+    #[tokio::test]
+    async fn speak_and_task_reject_whitespace_only_and_surface_upstream_failures() {
+        let h = H::new();
+        let _seen = crate::real::touch::fake::serve(
+            &h.app.cfg.touch_sock,
+            |_| json!({"ok": false, "error": "render_failed"}),
+        );
+        for blank in ["   ", "\n\t "] {
+            let (s, v) = h
+                .send("POST", "/v1/device/speak", Some(json!({"text": blank})))
+                .await;
+            assert_eq!((s, code(&v)), (StatusCode::BAD_REQUEST, "bad_request"));
+            let (s, v) = h
+                .send(
+                    "POST",
+                    "/v1/device/task.submit",
+                    Some(json!({"text": blank})),
+                )
+                .await;
+            assert_eq!((s, code(&v)), (StatusCode::BAD_REQUEST, "bad_request"));
+        }
+        let (s, v) = h
+            .send(
+                "POST",
+                "/v1/device/speak",
+                Some(json!({"text": "trigger error"})),
+            )
+            .await;
+        assert_eq!((s, code(&v)), (StatusCode::BAD_GATEWAY, "upstream_error"));
+    }
+
+    #[tokio::test]
+    async fn task_submit_ids_are_monotonic_and_pending_states_report_done_false() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let responses = [
+                (202u16, json!({"ok": true})),
+                (200u16, json!({"ok": true, "reply": null})),
+                (
+                    200u16,
+                    json!({"messages": [{"role": "user", "content": "working"}]}),
+                ),
+                (404u16, json!({"error": "missing"})),
+            ];
+            for (status, body) in responses {
+                if let Ok((mut c, _)) = l.accept() {
+                    let _ = c.set_read_timeout(Some(Duration::from_millis(300)));
+                    let mut buf = [0u8; 4096];
+                    let _ = c.read(&mut buf);
+                    let payload = body.to_string();
+                    let _ = write!(
+                        c,
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                }
+            }
+        });
+        let h = H::with(|c| c.openunum_addr = addr);
+        let (s1, v1) = h
+            .send(
+                "POST",
+                "/v1/device/task.submit",
+                Some(json!({"text": "first"})),
+            )
+            .await;
+        let (s2, v2) = h
+            .send(
+                "POST",
+                "/v1/device/task.submit",
+                Some(json!({"text": "second"})),
+            )
+            .await;
+        assert_eq!(s1, StatusCode::OK, "{v1}");
+        assert_eq!(s2, StatusCode::OK, "{v2}");
+        assert_eq!(v1["state"]["done"], false);
+        assert_eq!(v2["state"]["done"], false);
+        let id1: u64 = v1["state"]["session"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("device:task:")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let id2: u64 = v2["state"]["session"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("device:task:")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(id2 > id1, "strictly monotonic session ids: {id1} -> {id2}");
+
+        let (s3, v3) = h
+            .send(
+                "GET",
+                &format!(
+                    "/v1/device/task.get?session={}",
+                    v1["state"]["session"].as_str().unwrap()
+                ),
+                None,
+            )
+            .await;
+        assert_eq!(s3, StatusCode::OK, "{v3}");
+        assert_eq!(v3["state"]["done"], false);
+        assert!(v3["state"]["reply"].is_null());
+
+        let (s4, v4) = h
+            .send(
+                "GET",
+                "/v1/device/task.get?session=device:task:999999",
+                None,
+            )
+            .await;
+        assert_eq!((s4, code(&v4)), (StatusCode::NOT_FOUND, "not_found"));
     }
 }
 

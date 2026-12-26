@@ -20,7 +20,25 @@ use axum::{
     Json,
 };
 use serde_json::{json, Map, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+static LAST_TASK_ID: AtomicU64 = AtomicU64::new(0);
+
+fn next_task_session_id() -> String {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut cur = LAST_TASK_ID.load(Ordering::Relaxed);
+    loop {
+        let next = now_ms.max(cur.saturating_add(1));
+        match LAST_TASK_ID.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return format!("device:task:{next}"),
+            Err(actual) => cur = actual,
+        }
+    }
+}
 
 pub const API: &str = "device/1";
 
@@ -600,8 +618,10 @@ async fn run(app: &Shared, cap: &DevCap, a: &Args) -> ApiResult<Out> {
         "screenshot" => out(blocking(move || st::screenshot(&cfg, Duration::from_secs(4))).await?),
         "speak" => {
             let text = a.need_str("text")?;
-            if !(1..=1000).contains(&text.chars().count()) {
-                return Err(ApiError::bad_request("text must be 1-1000 characters"));
+            if text.trim().is_empty() || !(1..=1000).contains(&text.chars().count()) {
+                return Err(ApiError::bad_request(
+                    "text must be 1-1000 non-whitespace characters",
+                ));
             }
             // One call, no state left behind: the level applies to this playback only (s22-say restores
             // the amps on exit), so the caller never juggles volume.set. Capped at 8 of 10.
@@ -651,14 +671,12 @@ async fn run(app: &Shared, cap: &DevCap, a: &Args) -> ApiResult<Out> {
         }
         "task.submit" => {
             let text = a.need_str("text")?;
-            if !(1..=4000).contains(&text.chars().count()) {
-                return Err(ApiError::bad_request("text must be 1-4000 characters"));
+            if text.trim().is_empty() || !(1..=4000).contains(&text.chars().count()) {
+                return Err(ApiError::bad_request(
+                    "text must be 1-4000 non-whitespace characters",
+                ));
             }
-            let ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-            let session = format!("device:task:{ms}");
+            let session = next_task_session_id();
             // Agent-marked (never owner-claiming), and framed so the phone's agent knows who asks.
             let message = format!("[s22d task from the rig's agent, not from the owner] {text}");
             let addr = cfg.openunum_addr.clone();
@@ -681,9 +699,12 @@ async fn run(app: &Shared, cap: &DevCap, a: &Args) -> ApiResult<Out> {
                     v["error"]
                 )));
             }
-            out(
-                json!({"session": session, "done": code == 200, "reply": v.get("reply").cloned().unwrap_or(Value::Null)}),
-            )
+            let reply = v.get("reply").filter(|r| !r.is_null()).cloned();
+            out(json!({
+                "session": session,
+                "done": code == 200 && reply.is_some(),
+                "reply": reply.unwrap_or(Value::Null),
+            }))
         }
         "task.get" => {
             let session = a.need_str("session")?;
@@ -723,13 +744,18 @@ async fn run(app: &Shared, cap: &DevCap, a: &Args) -> ApiResult<Out> {
                     "OpenUnum /api/sessions: HTTP {code}"
                 )));
             }
-            let last = v["messages"]
+            let reply = v["messages"]
                 .as_array()
                 .and_then(|m| m.iter().rev().find(|x| x["role"] == "assistant"))
+                .and_then(|m| m.get("content"))
+                .filter(|c| !c.is_null())
                 .cloned();
-            out(
-                json!({"session": session, "reply": last.as_ref().map(|m| m["content"].clone()).unwrap_or(Value::Null), "messages": v["messages"].as_array().map(|m| m.len()).unwrap_or(0)}),
-            )
+            out(json!({
+                "session": session,
+                "done": reply.is_some(),
+                "reply": reply.unwrap_or(Value::Null),
+                "messages": v["messages"].as_array().map(|m| m.len()).unwrap_or(0),
+            }))
         }
         _ => Err(ApiError::new(
             StatusCode::NOT_FOUND,
