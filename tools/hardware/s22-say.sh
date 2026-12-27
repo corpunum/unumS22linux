@@ -55,12 +55,17 @@ ENGINE_SET=
 SID=${S22_TTS_SID:-0}       # supertonic sid 0-4 = female styles (0 = F1, owner's choice: female), 5-9 = male
 while [ $# -gt 0 ]; do
   case "$1" in
-    --out) OUT=$2; shift 2;;
-    --amp) AMP=$2; shift 2;;
-    --diag) DIAG=$2; shift 2;;
-    --wav) WAV=$2; shift 2;;
-    --engine) ENGINE=$2; ENGINE_SET=1; shift 2;;
-    --sid) SID=$2; shift 2;;
+    --out|--amp|--diag|--wav|--engine|--sid)
+      [ $# -ge 2 ] || { echo "s22-say: $1 requires an argument" >&2; exit 2; }
+      case "$1" in
+        --out) OUT=$2;;
+        --amp) AMP=$2;;
+        --diag) DIAG=$2;;
+        --wav) WAV=$2;;
+        --engine) ENGINE=$2; ENGINE_SET=1;;
+        --sid) SID=$2;;
+      esac
+      shift 2;;
     --) shift; break;;
     *) break;;
   esac
@@ -196,7 +201,7 @@ if [ -n "${S22_SAY_OUT:-}" ]; then   # render only: never touches the sound card
   if ! neural_tts "$R" "$TEXT"; then
     [ "${S22_SAY_STRICT:-}" = 1 ] && { echo "s22-say: $ENGINE failed (strict: no fallback)" >&2; rm -f "$CHROOT$R"; exit 1; }
     [ "$ENGINE" = espeak ] || echo "s22-say: $ENGINE failed, falling back to espeak-ng" >&2
-    run $OPT/usr/bin/espeak-ng -a "$AMP" -s 150 -w "$R" "$TEXT" || { rm -f "$CHROOT$R"; exit 1; }
+    run $OPT/usr/bin/espeak-ng -a "$AMP" -s 150 -w "$R" -- "$TEXT" || { rm -f "$CHROOT$R"; exit 1; }
     VOICE_USED=espeak-fallback
   fi
   voice_log "${VOICE_USED:-$ENGINE}"
@@ -230,7 +235,7 @@ if [ -z "$WAV" ]; then
   if ! neural_tts "$WAV" "$TEXT"; then
     [ "${S22_SAY_STRICT:-}" = 1 ] && { echo "s22-say: $ENGINE failed (strict: no fallback)" >&2; exit 1; }
     [ "$ENGINE" = espeak ] || echo "s22-say: $ENGINE failed, falling back to espeak-ng" >&2
-    run $OPT/usr/bin/espeak-ng -a "$AMP" -s 150 -w "$WAV" "$TEXT" || exit 1
+    run $OPT/usr/bin/espeak-ng -a "$AMP" -s 150 -w "$WAV" -- "$TEXT" || exit 1
     VOICE_USED=espeak-fallback
   fi
   voice_log "${VOICE_USED:-$ENGINE}"

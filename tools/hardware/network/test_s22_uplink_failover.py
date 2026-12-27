@@ -746,6 +746,13 @@ class Config(Base):
                           c['min_failover_s'], c['failover_dns']),
                          ('eno1', ['1.1.1.1', '9.9.9.9'], 10, 3, 6, 50, 300, DNS))
 
+    def test_bool_rejected_for_integer_config_fields(self):
+        for field in ('interval_s', 'down_after', 'up_after', 'metric', 'min_failover_s', 'keepalive_s'):
+            with self.subTest(field=field):
+                self.write_conf(**{field: True})
+                with self.assertRaises(self.m.ConfigError):
+                    self.m.load_config(self.conf)
+
     def test_token_never_in_audit_or_state(self):
         self.reconf(up_after=1, min_failover_s=0)
         self.step(3)

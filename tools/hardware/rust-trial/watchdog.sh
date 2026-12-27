@@ -10,6 +10,9 @@ SIGLOG=${S22_WATCHDOG_SIGLOG:-/srv/s22/state/watchdog-signals.log}   # every sig
 SIGMAX=${S22_WATCHDOG_SIGMAX:-2097152}
 WDMAX=${S22_WATCHDOG_WDMAX:-2097152}
 ROT_EVERY=${S22_WATCHDOG_ROT_EVERY:-60}
+case "$SIGMAX" in ''|*[!0-9]*) SIGMAX=2097152;; esac
+case "$WDMAX" in ''|*[!0-9]*) WDMAX=2097152;; esac
+case "$ROT_EVERY" in ''|*[!0-9]*|0) ROT_EVERY=60;; esac
 SLEEP_S=${S22_WATCHDOG_SLEEP:-1}
 MAX_TICKS=${S22_WATCHDOG_MAX_TICKS:-0}
 tick=0
@@ -24,14 +27,17 @@ rotlog() {
   return 0
 }
 # kids PID: log state letter + comm of every other process whose pgrp or session is PID (setsid job)
-kids() { for _f in /proc/[0-9]*/stat; do
-    read -r _l < $_f 2>/dev/null || continue
-    _c=${_l#*\(}; _c=${_c%\)*}; set -- $1 ${_l##*\) }   # $1=PID $2=state $3=ppid $4=pgrp $5=sess
+kids() {
+  _kpid=$1
+  for _f in /proc/[0-9]*/stat; do
+    read -r _l < "$_f" 2>/dev/null || continue
+    _c=${_l#*\(}; _c=${_c%\)*}; set -- "$_kpid" ${_l##*\) }   # $1=PID $2=state $3=ppid $4=pgrp $5=sess
     _p=${_f#/proc/}; _p=${_p%/stat}
     [ "$_p" != "$1" ] && { [ "$4" = "$1" ] || [ "$5" = "$1" ]; } && echo "$now CHILD pid=$_p st=$2 comm=$_c" >> "$SIGLOG"
-  done; }
+  done
+}
 mkdir -p "$D/logs" 2>/dev/null || :
-echo $$ > "$D/watchdog.pid"
+printf '%s\n' "$$" > "$D/watchdog.pid.tmp" && mv -f "$D/watchdog.pid.tmp" "$D/watchdog.pid"
 # sig NAME TARGET WHY: send a signal and log it (time, signal, target, rc, why)
 sig() { kill -$1 -- $2 2>/dev/null; _rc=$?; echo "$(date +%s) SIG $1 target=$2 rc=$_rc why=$3" >> "$SIGLOG"; return $_rc; }
 paused=0; hot_n=0; abort_n=0; cool_n=0
@@ -56,12 +62,14 @@ while :; do
     if [ "$mc" -gt "$max" ]; then max=$mc; maxn=bat_ps; fi ;;
   esac
   pid=$(cat "$PIDF" 2>/dev/null)
+  case "$pid" in ''|*[!0-9]*) pid=;; esac
+  [ -n "$pid" ] && [ "$pid" -le 1 ] && pid=
   jl=$(cat "$CURF" 2>/dev/null)
   state=idle
   if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
     state=run
-    read -r st < /proc/$pid/stat 2>/dev/null && echo "$now STAT $st" >> "$SIGLOG"
-    kids $pid
+    read -r st < "/proc/$pid/stat" 2>/dev/null && echo "$now STAT $st" >> "$SIGLOG"
+    kids "$pid"
     if [ "$max" -ge 42000 ]; then abort_n=$((abort_n+1)); else abort_n=0; fi
     if [ "$max" -ge 40000 ]; then hot_n=$((hot_n+1)); else hot_n=0; fi
     if [ "$max" -lt 38000 ]; then cool_n=$((cool_n+1)); else cool_n=0; fi

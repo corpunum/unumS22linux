@@ -107,6 +107,29 @@ class SayHook(unittest.TestCase):
                              capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, res.stderr)
 
+    def test_s22_say_option_guards_and_espeak_end_of_options(self):
+        s = (HERE / 's22-say.sh').read_text(encoding='utf-8')
+        # Both espeak-ng invocations must separate options from user text with --
+        self.assertEqual(s.count('espeak-ng -a "$AMP" -s 150 -w "$R" -- "$TEXT"')
+                         + s.count('espeak-ng -a "$AMP" -s 150 -w "$WAV" -- "$TEXT"'), 2)
+        for flag in ('--out', '--amp', '--diag', '--wav', '--engine', '--sid'):
+            res = subprocess.run(['sh', str(HERE / 's22-say.sh'), flag],
+                                 capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 2, (flag, res.stderr))
+            self.assertIn('requires an argument', res.stderr)
+
+    def test_s22_rec_shell_syntax_and_duration_validation(self):
+        rec = HERE / 's22-rec.sh'
+        syn = subprocess.run(['sh', '-n', str(rec)], capture_output=True, text=True, check=False)
+        self.assertEqual(syn.returncode, 0, syn.stderr)
+        for bad in ('0', '-5', 'abc', '$(id)'):
+            res = subprocess.run(['sh', str(rec), bad, '/tmp/out.wav'],
+                                 capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 2, (bad, res.stderr))
+            self.assertIn('positive integer', res.stderr)
+        src = rec.read_text(encoding='utf-8')
+        self.assertIn('exit "$rc"', src)
+
     def test_skip_first_loudnorm_is_off_by_default_and_opt_in(self):
         s = (HERE / 's22-say.sh').read_text(encoding='utf-8')
         m = re.search(

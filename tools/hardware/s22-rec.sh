@@ -21,6 +21,9 @@ STOP=
 if [ "${1:-}" = --stop-file ]; then STOP=${2:-}; shift 2 || exit 2; fi
 [ $# -eq 2 ] || { echo "usage: s22-rec [--stop-file FILE] SECONDS OUT.wav" >&2; exit 2; }
 SECS=$1; OUT=$2
+case "$SECS" in
+  ''|*[!0-9]*|0) echo "s22-rec: SECONDS must be a positive integer" >&2; exit 2;;
+esac
 CHROOT=/mnt/omarchy-trial; OPT=/opt/s22-audio; MIX=$CHROOT$OPT/mixer
 run() { chroot "$CHROOT" /usr/bin/env LD_LIBRARY_PATH=$OPT/usr/lib "$@"; }
 amx() { run $OPT/usr/bin/amixer -c0 -q "$@"; }
@@ -89,4 +92,7 @@ raw = open(sys.argv[1], "rb").read()
 a = array.array("h", raw[:len(raw) // 8 * 8]); mono = a[0::4]
 dst = wave.open(sys.argv[2], "wb"); dst.setnchannels(1); dst.setsampwidth(2)
 dst.setframerate(48000); dst.writeframes(mono.tobytes()); dst.close()' "$TMP" "$TMP.mono" || exit 1
-cp "$CHROOT$TMP.mono" "$OUT.tmp" && mv "$OUT.tmp" "$OUT"; rm -f "$CHROOT$TMP.mono"
+cp "$CHROOT$TMP.mono" "$OUT.tmp" && mv -f "$OUT.tmp" "$OUT"; rc=$?
+[ "$rc" -eq 0 ] || rm -f "$OUT.tmp"
+rm -f "$CHROOT$TMP.mono"
+exit "$rc"

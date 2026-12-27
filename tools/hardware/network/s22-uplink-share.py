@@ -146,18 +146,29 @@ def read_json(p: Path) -> dict:
 
 def write_json(p: Path, v: dict) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(p.suffix + '.tmp')
+    tmp = p.with_name(f'.{p.name}.{os.getpid()}.tmp')
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, 'w') as f:
-        json.dump(v, f)
-    os.replace(tmp, p)
+    try:
+        with os.fdopen(fd, 'w') as f:
+            json.dump(v, f)
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def audit(event: str, **kw) -> None:
-    AUDIT.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(AUDIT, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    with os.fdopen(fd, 'a') as f:
-        f.write(json.dumps({'ts': round(now()), 'event': event, **kw}) + '\n')
+    """Best-effort: a full disk or unwritable audit path must never skip teardown or watchdog spawn."""
+    try:
+        AUDIT.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(AUDIT, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, 'a') as f:
+            f.write(json.dumps({'ts': round(now()), 'event': event, **kw}) + '\n')
+    except OSError:
+        pass
 
 
 def _validate_private_ipv4(raw, label: str) -> str:
@@ -259,7 +270,7 @@ def teardown() -> list[str]:
                  ['-t', 'filter', '-X', 'S22SHARE'], ['-t', 'nat', '-D', 'POSTROUTING', '-j', 'S22SHARE_NAT'],
                  ['-t', 'nat', '-F', 'S22SHARE_NAT'], ['-t', 'nat', '-X', 'S22SHARE_NAT']):
         run(IPT + argv, check=False)
-    for _ in range(len(rig_addrs_safe())):
+    for _ in range(16):
         if run(['ip', 'rule', 'del', 'priority', PRIO], check=False).returncode != 0:
             break
     run(['ip', 'route', 'flush', 'table', TABLE], check=False)
@@ -268,13 +279,6 @@ def teardown() -> list[str]:
     if run(IPT + ['-t', 'filter', '-S', 'S22SHARE'], check=False).returncode == 0:
         left.append('S22SHARE chain')
     return left
-
-
-def rig_addrs_safe() -> list[str]:
-    try:
-        return rig_addrs()
-    except RuntimeError:
-        return ['']
 
 
 def restore_mode(state: dict) -> None:

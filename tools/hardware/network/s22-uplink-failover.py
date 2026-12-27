@@ -164,11 +164,18 @@ def read_json(p: Path) -> dict:
 
 def write_json(p: Path, v: dict) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(p.suffix + '.tmp')
+    tmp = p.with_name(f'.{p.name}.{os.getpid()}.tmp')
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, 'w') as f:
-        json.dump(v, f)
-    os.replace(tmp, p)
+    try:
+        with os.fdopen(fd, 'w') as f:
+            json.dump(v, f)
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def audit(event: str, **kw) -> None:
@@ -210,10 +217,10 @@ def load_config(path: Path) -> dict:
     if not cfg['token']:
         raise ConfigError('token_file is empty')
     for k in ('interval_s', 'down_after', 'up_after', 'metric'):
-        if not isinstance(cfg[k], int) or cfg[k] < 1:
+        if isinstance(cfg[k], bool) or not isinstance(cfg[k], int) or cfg[k] < 1:
             raise ConfigError(f'{k} must be a positive integer')
     for k in ('min_failover_s', 'keepalive_s'):
-        if not isinstance(cfg[k], int) or cfg[k] < 0:
+        if isinstance(cfg[k], bool) or not isinstance(cfg[k], int) or cfg[k] < 0:
             raise ConfigError(f'{k} must be a non-negative integer')
     if not isinstance(cfg['dev'], str) or not cfg['dev'] or cfg['dev'].startswith('-'):
         raise ConfigError('dev must be an interface name')

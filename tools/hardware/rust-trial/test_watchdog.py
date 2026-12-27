@@ -154,6 +154,17 @@ class WatchdogRotationTests(unittest.TestCase):
             self.assertFalse(siglog.exists())
             self.assertEqual(sig_rot.read_text(encoding="utf-8").splitlines()[-1], marker)
 
+    def test_rejects_unsafe_job_pids_and_zero_rot_every(self) -> None:
+        for bad_pid in ("1", "0", "-1", "not-a-pid", "123 456"):
+            with self.subTest(pid=bad_pid), tempfile.TemporaryDirectory(prefix="s22-wd-pid-") as td:
+                base = Path(td)
+                (base / "job.pid").write_text(f"{bad_pid}\n", encoding="utf-8")
+                res = _run_watchdog(base, max_ticks=1, extra_env={"S22_WATCHDOG_ROT_EVERY": "0"})
+                self.assertEqual(res.returncode, 0, res.stderr)
+                wdlog = base / "logs" / "watchdog.log"
+                self.assertIn("state=idle", wdlog.read_text(encoding="utf-8"))
+                self.assertFalse((base / "watchdog-signals.log").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

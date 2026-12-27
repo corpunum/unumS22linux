@@ -320,6 +320,45 @@ class GuardTest(Base):
         self.assertEqual(self.audit()[-1]['reason'], 'sweep')
         self.assertFalse(self.m.sweep()['swept'], 'nothing left')
 
+    def test_teardown_drains_all_rules_even_if_config_changed(self):
+        # Simulate two priority-1177 rules installed (LAN + USB), then rig_usb removed before teardown
+        self.m.CONF.write_text(json.dumps({'rig': '192.168.1.50'}))
+        deletes = []
+        remaining = [2]
+
+        def fake_run(argv, check=True):
+            if argv[:4] == ['ip', 'rule', 'del', 'priority']:
+                deletes.append(argv)
+                if remaining[0] > 0:
+                    remaining[0] -= 1
+                    return type('R', (), {'returncode': 0, 'stdout': '', 'stderr': ''})()
+                return type('R', (), {'returncode': 2, 'stdout': '', 'stderr': 'RTNETLINK: No such file'})()
+            return type('R', (), {'returncode': 1, 'stdout': '', 'stderr': ''})()
+
+        orig_run = self.m.run
+        self.m.run = fake_run
+        try:
+            self.m.teardown()
+        finally:
+            self.m.run = orig_run
+        self.assertEqual(remaining[0], 0, 'all stale rules at priority 1177 must be deleted')
+        self.assertEqual(len(deletes), 3)
+
+    def test_unwritable_audit_never_skips_watchdog_or_breaks_off(self):
+        # Point AUDIT at an existing directory so os.open raises IsADirectoryError (OSError)
+        bad_audit = Path(self.tmp.name) / 'audit-is-a-dir'
+        bad_audit.mkdir()
+        self.m.AUDIT = bad_audit
+        spawned = []
+        self.m.spawn_watchdog = lambda: spawned.append(True)
+        out_on = self.m.on()
+        self.assertTrue(out_on['ok'])
+        self.assertTrue(out_on['on'])
+        self.assertEqual(spawned, [True], 'watchdog must still spawn when audit write fails')
+        out_off = self.m.off(reason='request')
+        self.assertTrue(out_off['ok'])
+        self.assertFalse(out_off['on'])
+
 
 class ParseTrace(unittest.TestCase):
     OK = b'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nfl=1\nh=1.1.1.1\nip=203.0.113.7\ncolo=ATH\nhttp=http/1.0\n'

@@ -914,7 +914,7 @@ class Daemon:
         name = f'{int(time.time() * 1000)}-{os.getpid()}.wav'
         env = {**os.environ, 'S22_SAY_OUT': str(out_dir / name)}
         t0 = time.monotonic()
-        r = subprocess.run([SAY, '--engine', engine, text], env=env, capture_output=True, text=True, timeout=180)
+        r = subprocess.run([SAY, '--engine', engine, '--', text], env=env, capture_output=True, text=True, timeout=180)
         ok = r.returncode == 0 and (out_dir / name).exists()
         res = {'ok': ok, 'path': f'{RUN_IN}/tts/{name}' if ok else None, 'engine': engine,
                'ms': round((time.monotonic() - t0) * 1000), 'played': False,

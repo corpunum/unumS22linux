@@ -559,8 +559,39 @@ class OwnerPairTest(unittest.TestCase):
         self.assertTrue(td.owner_refused(out))
 
 
-if __name__ == '__main__':
-    unittest.main()
+class TtsSafetyTest(unittest.TestCase):
+    def test_cmd_tts_passes_end_of_options_before_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            saved = (td.RUN, td.SAY, td.log)
+            seen = []
+
+            class R:
+                returncode = 0
+                stdout = ''
+                stderr = ''
+
+            def fake_run(argv, **kw):
+                seen.append(argv)
+                out_path = kw['env']['S22_SAY_OUT']
+                Path(out_path).write_bytes(b'RIFF')
+                return R()
+
+            td.RUN = run_dir
+            td.SAY = '/fake/s22-say'
+            td.log = lambda **k: None
+            try:
+                d = td.Daemon(gestures=False, ui=False)
+                orig_run = td.subprocess.run
+                td.subprocess.run = fake_run
+                try:
+                    res = d.cmd_tts({'text': '-f/root/.openunum/secrets', 'engine': 'espeak', 'play': False})
+                finally:
+                    td.subprocess.run = orig_run
+            finally:
+                td.RUN, td.SAY, td.log = saved
+            self.assertTrue(res['ok'])
+            self.assertEqual(seen, [['/fake/s22-say', '--engine', 'espeak', '--', '-f/root/.openunum/secrets']])
 
 
 class BackendTest(unittest.TestCase):
@@ -663,3 +694,7 @@ class BackendTest(unittest.TestCase):
         finally:
             td.FASTSHELL = saved
             td.FALLBACK_UNTIL[0] = 0.0
+
+
+if __name__ == '__main__':
+    unittest.main()
