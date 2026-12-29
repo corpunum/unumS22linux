@@ -9,6 +9,14 @@ Owner session: `s-s22linux` (Claude Code, long-lived). Orchestrator: `corpunum-8
 Private access details (tailnet name, SSH options, allowlists) live in an untracked `local.env`
 (see `s22-local.env.example`) and in the owner's private notes, never here.
 
+## RESUMED 2026-12-29 13:15 EET (rig restart, session-spawn) - read this before STATE NOW
+- The 12-10 pause is over. The phone did not reboot (up 47 days), so the watchdog boot launcher's boot proof is STILL pending.
+- Phone checked 12-29: llama wrapper = main (md5 66fc693b), `/health` ok, OpenUnum healthy, 25 C, no inhibit file.
+- Merged to main on 12-10 after the pause: watchdog log rotation (d0c17bd6) and opt-in `S22_LOUDNORM_SKIP_FIRST` in s22-say (c19b2eef).
+  - Rotation DEPLOYED 12-29 (backup `watchdog.sh.bak-20261229`; old 129 MB log kept as `logs/watchdog.log.pre-rotation-20261229.gz`, 6 MB; watchdog pid 19749).
+  - The s22-say change is NOT on the phone (opt-in, off by default, so nothing is lost).
+- NOT on main: 81d1838f, 0fccddb8 (branch feat/lane14-...-20261226) and 18f7a843 (boost/s22-wave8c-20261227): s22d, uplink, TTS hardening. Not deployed by this session; unumship queue for this repo is empty. s-s22linux is reviewing them (read-only) on 12-29.
+
 ## STATE NOW (2026-12-10 03:00 EET, s-s22linux; current parent/orchestrator session: corpunum-138)
 Read this section first. Dated sections further down are history in time order; where they say "CPU-only", "switch NOT done" or "waiting for 138", this section wins.
 - **Local LLM in production (since 12-10 ~01:10):** heretic Gemma-4 E2B Q4_0 + MTP draft on Vulkan, 1 thread pinned to cpu4, behind `s22-llama-ondemand` (front 8090, backend 8091 on demand) with a thermal guard: pace new requests at 62 C, SIGSTOP the backend at 69 C, resume below 63 C, two trips = stop + HTTP 503 `thermal` for up to 120 s. Guard + SIGTERM fix are shipped green on main.
