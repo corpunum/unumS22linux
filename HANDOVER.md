@@ -17,6 +17,12 @@ Private access details (tailnet name, SSH options, allowlists) live in an untrac
   - The s22-say change is NOT on the phone (opt-in, off by default, so nothing is lost).
 - NOT on main: 81d1838f, 0fccddb8 (branch feat/lane14-...-20261226) and 18f7a843 (boost/s22-wave8c-20261227): s22d, uplink, TTS hardening. Not deployed by this session; unumship queue for this repo is empty. s-s22linux is reviewing them (read-only) on 12-29.
 
+### Review of the unmerged commits (12-29, read-only, host tests pass, no merge conflicts)
+- 81d1838f: OK to merge (minor: `task.get` marks done on any assistant message, maybe an interim one).
+- 0fccddb8: FIX FIRST. (1) HIGH `tools/hardware/network/s22-uplink-failover.py:296-307,744`: one missed phone status during a USB failover moves the default route from usb0 to the Wi-Fi fallback on eno1 (reproduced in a scratch test). (2) HIGH same file `:527-549`: failover DNS stays on eno1 while traffic goes over usb0 (code reading). (3) MED `s22-uplink-share.py:40,47`: battery floor 40% -> 15% whenever `usb/online`=1, even without a USB config (weak port could drain the phone). (4) MED failover `:296-305,510`: no `rig_usb` on the phone = USB still preferred and Wi-Fi not retried; USB only found via the api URL. (5) LOW s22d `device.rs:129`, `DEVICE_API.md:121` still say 40%.
+- 18f7a843: no blocking bug, but depends on 0fccddb8.
+- Rig installs main's failover script (not the branch), so the HIGH bugs are not live. UNVERIFIED: anything on hardware, the usb power node on the S22.
+
 ## STATE NOW (2026-12-10 03:00 EET, s-s22linux; current parent/orchestrator session: corpunum-138)
 Read this section first. Dated sections further down are history in time order; where they say "CPU-only", "switch NOT done" or "waiting for 138", this section wins.
 - **Local LLM in production (since 12-10 ~01:10):** heretic Gemma-4 E2B Q4_0 + MTP draft on Vulkan, 1 thread pinned to cpu4, behind `s22-llama-ondemand` (front 8090, backend 8091 on demand) with a thermal guard: pace new requests at 62 C, SIGSTOP the backend at 69 C, resume below 63 C, two trips = stop + HTTP 503 `thermal` for up to 120 s. Guard + SIGTERM fix are shipped green on main.
